@@ -1,5 +1,5 @@
 use gpui::{App, RenderImage};
-use harfrust::{FontRef, ShaperData, UnicodeBuffer};
+use harfrust::{FontRef, ShapeOptions, ShaperData, UnicodeBuffer};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -111,7 +111,8 @@ pub fn extract_emoji_png(font_bytes: &[u8], emoji: &str) -> Option<Vec<u8>> {
     for text in candidates {
         let mut buf = UnicodeBuffer::new();
         buf.push_str(&text);
-        let glyphs = shaper.shape(buf, &[]);
+        buf.guess_segment_properties();
+        let glyphs = shaper.shape(buf, ShapeOptions::default());
         for info in glyphs.glyph_infos() {
             if info.glyph_id == 0 {
                 continue;
