@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hina
+Comment=Plan personal and shared tasks
+Comment[ru]=Личные и общие задачи
+Exec=hina-desktop
+Icon=hina
+Terminal=false
+Categories=Office;ProjectManagement;

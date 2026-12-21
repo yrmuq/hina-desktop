@@ -21,15 +21,26 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libasound2-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers xvfb xauth fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libasound2-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers xvfb xauth fonts-dejavu-core imagemagick
       - run: cargo test --locked
       - run: cargo build --locked
       - name: Launch native window
         run: xvfb-run -a bash tests/window.sh
+      - name: Verify the development AppImage
+        run: |
+          curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o tool
+          curl -fsSL https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 -o runtime
+          echo "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  tool" | sha256sum -c -
+          echo "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  runtime" | sha256sum -c -
+          chmod +x tool
+          packaging/appimage.sh target/debug/hina-desktop tool runtime Hina-x86_64.AppImage
+          xvfb-run -a bash tests/window.sh ./Hina-x86_64.AppImage --appimage-extract-and-run
       - if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Hina-linux-check
-          path: target/debug/hina-desktop
+          path: |
+            Hina-x86_64.AppImage
+            window.png
           if-no-files-found: error
           retention-days: 3

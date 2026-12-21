@@ -13,7 +13,7 @@
 
 Hina Desktop is a native Linux client for the Hina task planner. The design uses Rust and GPUI to keep editing responsive offline.
 
-[Architecture and acceptance criteria](docs/architecture.md)
+[Development notes](docs/development.md) · [Architecture and acceptance criteria](docs/architecture.md)
 
 ---
 

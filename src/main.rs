@@ -69,8 +69,31 @@ impl Hina {
             }
         })
         .detach();
+        let state = store.selected();
+        if let Some(host) = state["host"].as_str().map(str::to_owned) {
+            let id = txt(&state, "id").to_owned();
+            cx.spawn(async move |this, cx| {
+                let copy = id.clone();
+                let session = cx
+                    .background_executor()
+                    .spawn(async move { Session::restore(copy, host) })
+                    .await;
+                let _ = this.update(cx, |h, cx| {
+                    if h.state["id"] == id && h.session.is_none() {
+                        h.session = session;
+                        if h.session.is_some() {
+                            h.sync(cx)
+                        } else {
+                            h.message = h.tr("Sign in to sync", "Войди для синхронизации").into()
+                        }
+                        cx.notify()
+                    }
+                });
+            })
+            .detach();
+        }
         Self {
-            state: store.load("local"),
+            state,
             store,
             screen: "list".into(),
             view: "today".into(),
@@ -179,9 +202,28 @@ impl Hina {
                 match result {
                     Ok(r) => {
                         session.token = txt(&r, "token").into();
+                        let id = txt(&r, "id").to_owned();
+                        if id.parse::<uuid::Uuid>().is_err() || session.token.len() != 64 {
+                            h.message = "Invalid response".into();
+                            cx.notify();
+                            return;
+                        }
+                        let profile = format!("{}|{}", session.host.trim_end_matches('/'), id);
+                        let mut local = h.store.load(&profile);
+                        local["host"] = json!(session.host);
+                        local["login"] = r["login"].clone();
+                        if !h.save(local) {
+                            cx.notify();
+                            return;
+                        }
+                        h.store.select(&profile);
+                        let copy = session.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = copy.remember(&profile);
+                            })
+                            .detach();
                         h.session = Some(session);
-                        h.state = h.store.load(txt(&r, "id"));
-                        h.state["login"] = r["login"].clone();
                         h.back();
                         h.view = "today".into();
                         h.sync(cx);
@@ -248,6 +290,7 @@ impl Hina {
             "sync" => self.sync(cx),
             "local" if !self.busy => {
                 self.session = None;
+                self.store.select("local");
                 self.state = self.store.load("local");
                 self.view = "today".into();
                 self.back()
@@ -265,10 +308,12 @@ impl Hina {
             "server" => {
                 self.screen = "connect".into();
                 self.seed = seed();
+                let host = self.state["host"].as_str().unwrap_or("https://").to_owned();
+                let login = txt(&self.state, "login").to_owned();
                 self.fields(
                     &[
-                        ("https://", "https://", false),
-                        (self.tr("Login", "Логин"), "", false),
+                        ("https://", &host, false),
+                        (self.tr("Login", "Логин"), &login, false),
                         (self.tr("Password", "Пароль"), "", true),
                         ("TOTP", "", false),
                         (

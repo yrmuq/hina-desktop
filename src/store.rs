@@ -246,3 +246,64 @@ mod tests {
         assert_eq!(r["tasks"][0]["title"], "late")
     }
 }
+
+impl Store {
+    pub fn select(&self, id: &str) -> bool {
+        self.save(&json!({"id":"active", "selected":id}))
+    }
+    pub fn selected(&self) -> V {
+        let index = self.load("active");
+        self.load(index["selected"].as_str().unwrap_or("local"))
+    }
+}
+impl Session {
+    pub fn remember(&self, id: &str) -> std::io::Result<()> {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let mut child = Command::new("/usr/bin/secret-tool")
+            .args([
+                "store",
+                "--label=Hina",
+                "application",
+                "hina",
+                "account",
+                id,
+                "server",
+                &self.host,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(self.token.as_bytes())?;
+        if !child.wait()?.success() {
+            return Err(std::io::Error::other("Keyring unavailable"));
+        }
+        Ok(())
+    }
+    pub fn restore(id: String, host: String) -> Option<Self> {
+        let out = std::process::Command::new("/usr/bin/secret-tool")
+            .args([
+                "lookup",
+                "application",
+                "hina",
+                "account",
+                &id,
+                "server",
+                &host,
+            ])
+            .output()
+            .ok()?;
+        let token = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+        if out.status.success() && token.len() == 64 {
+            Some(Self { host, token })
+        } else {
+            None
+        }
+    }
+}
