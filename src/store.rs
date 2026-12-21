@@ -256,6 +256,8 @@ pub struct LocalSettings {
     pub window_width: f32,
     #[serde(default = "def_height")]
     pub window_height: f32,
+    #[serde(default = "def_sidebar_width")]
+    pub sidebar_width: f32,
 }
 
 fn def_auto() -> String {
@@ -267,6 +269,9 @@ fn def_width() -> f32 {
 fn def_height() -> f32 {
     760.0
 }
+fn def_sidebar_width() -> f32 {
+    264.0
+}
 
 impl Default for LocalSettings {
     fn default() -> Self {
@@ -276,6 +281,7 @@ impl Default for LocalSettings {
             path_mappings: Vec::new(),
             window_width: def_width(),
             window_height: def_height(),
+            sidebar_width: def_sidebar_width(),
         }
     }
 }

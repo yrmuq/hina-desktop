@@ -34,34 +34,36 @@ pub struct Palette {
     pub p4: u32,
 }
 
+// 1-to-1 with Android MaterialTheme lightColorScheme (#5947ba, #f6f6fb, #ffffff)
 pub const LIGHT: Palette = Palette {
-    sidebar_bg: 0xf5f5fa,
-    main_bg: 0xffffff,
-    detail_bg: 0xfafafe,
-    card_bg: 0xf7f7fc,
-    card_hover: 0xebe8f9,
-    active_bg: 0xe6e1ff,
-    border: 0xe5e6f0,
-    ink: 0x222236,
-    muted: 0x6f7086,
+    sidebar_bg: 0xffffff,
+    main_bg: 0xf6f6fb,
+    detail_bg: 0xffffff,
+    card_bg: 0xffffff,
+    card_hover: 0xefeef7,
+    active_bg: 0xeae6fa,
+    border: 0xe6e6f0,
+    ink: 0x1c1b29,
+    muted: 0x74768c,
     accent: 0x5947ba,
     danger: 0xc23842,
     p1: 0xd9383a,
-    p2: 0xe68a2e,
-    p3: 0x3674c4,
+    p2: 0xec9031,
+    p3: 0x3973ba,
     p4: 0x8f92a6,
 };
 
+// 1-to-1 with Android MaterialTheme darkColorScheme (#9585ff, #161822, #1f2230)
 pub const DARK: Palette = Palette {
-    sidebar_bg: 0x161822,
-    main_bg: 0x1d202d,
-    detail_bg: 0x181b26,
-    card_bg: 0x25293a,
-    card_hover: 0x2f344a,
-    active_bg: 0x352f59,
-    border: 0x2e3347,
-    ink: 0xedeff7,
-    muted: 0x9aa0b8,
+    sidebar_bg: 0x1f2230,
+    main_bg: 0x161822,
+    detail_bg: 0x1f2230,
+    card_bg: 0x1f2230,
+    card_hover: 0x292d40,
+    active_bg: 0x2e2c4a,
+    border: 0x2c3044,
+    ink: 0xeceef8,
+    muted: 0x969cb5,
     accent: 0x9585ff,
     danger: 0xe56b73,
     p1: 0xf05d60,
@@ -87,18 +89,16 @@ pub fn detect_system_dark() -> bool {
     false
 }
 
-pub fn palette(pref: ThemePref) -> Palette {
+pub fn is_dark(pref: ThemePref) -> bool {
     match pref {
-        ThemePref::Light => LIGHT,
-        ThemePref::Dark => DARK,
-        ThemePref::Auto => {
-            if detect_system_dark() {
-                DARK
-            } else {
-                LIGHT
-            }
-        }
+        ThemePref::Light => false,
+        ThemePref::Dark => true,
+        ThemePref::Auto => detect_system_dark(),
     }
+}
+
+pub fn palette(pref: ThemePref) -> Palette {
+    if is_dark(pref) { DARK } else { LIGHT }
 }
 
 pub fn priority_color(p: &Palette, level: i64) -> u32 {

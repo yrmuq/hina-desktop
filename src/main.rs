@@ -1,6 +1,7 @@
 mod desktop_env;
 mod emoji;
 mod i18n;
+mod icons;
 mod ics;
 mod links;
 mod markdown;
@@ -14,7 +15,7 @@ mod vault;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
-    Root,
+    Root, Theme, ThemeMode,
     input::{Input, InputEvent, InputState},
 };
 use i18n::{Catalog, LangPref};
@@ -24,6 +25,36 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use store::*;
 use theme::{Palette, ThemePref};
+
+#[derive(Clone)]
+struct DraggedTask {
+    id: String,
+    title: String,
+}
+
+struct DragGhost {
+    title: String,
+    bg: u32,
+    fg: u32,
+    border: u32,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_xl()
+            .bg(rgb(self.bg))
+            .text_color(rgb(self.fg))
+            .border_1()
+            .border_color(rgb(self.border))
+            .shadow_md()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .child(self.title.clone())
+    }
+}
 
 const NAV: &[(&str, &str, u32)] = &[
     ("inbox", "📥", 2),
@@ -50,8 +81,11 @@ struct Hina {
     collapsed_projects: HashSet<String>,
     emoji_group: usize,
     emoji_query: String,
-    // Persistent inputs
-    quick_input: Option<Entity<InputState>>,
+    search_open: bool,
+    sort_menu_open: bool,
+    project_menu_open: bool,
+    resizing_sidebar: bool,
+    // Persistent search input (shown only when search_open == true)
     search_input: Option<Entity<InputState>>,
     // Dynamic inputs for active detail / modal / settings forms
     inputs: Vec<Entity<InputState>>,
@@ -153,25 +187,19 @@ impl Hina {
         }
 
         let lang_pref = LangPref::from_str(&local_cfg.language);
-        let quick_ph = catalog.get(lang_pref, 14).to_owned();
-        let search_ph = catalog.get(lang_pref, 1).to_owned();
-        let quick_input = cx.new(|cx| InputState::new(win, cx).placeholder(quick_ph));
-        let search_input = cx.new(|cx| InputState::new(win, cx).placeholder(search_ph));
-
-        cx.subscribe_in(
-            &quick_input,
-            win,
-            |this, input, ev: &InputEvent, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    let title = input.read(cx).value().trim().to_owned();
-                    if !title.is_empty() {
-                        this.quick_create_task(title, cx);
-                        input.update(cx, |s, cx| s.set_value("", win, cx));
-                    }
-                }
+        let dark = theme::is_dark(ThemePref::from_str(&local_cfg.theme));
+        Theme::change(
+            if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
             },
-        )
-        .detach();
+            Some(win),
+            cx,
+        );
+
+        let search_ph = catalog.get(lang_pref, 1).to_owned();
+        let search_input = cx.new(|cx| InputState::new(win, cx).placeholder(search_ph));
 
         cx.subscribe_in(&search_input, win, |this, input, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
@@ -181,7 +209,7 @@ impl Hina {
         })
         .detach();
 
-        Self {
+        let mut app = Self {
             store,
             local_cfg,
             catalog,
@@ -194,7 +222,10 @@ impl Hina {
             collapsed_projects: HashSet::new(),
             emoji_group: 6,
             emoji_query: String::new(),
-            quick_input: Some(quick_input),
+            search_open: false,
+            sort_menu_open: false,
+            project_menu_open: false,
+            resizing_sidebar: false,
             search_input: Some(search_input),
             inputs: vec![],
             message: String::new(),
@@ -209,7 +240,11 @@ impl Hina {
             recovery_remaining: 0,
             autostart,
             quick_add_mode,
+        };
+        if quick_add_mode {
+            app.open_new_task(win, cx);
         }
+        app
     }
 
     fn lang(&self) -> LangPref {
@@ -275,7 +310,7 @@ impl Hina {
         true
     }
 
-    fn quick_create_task(&mut self, title: String, cx: &mut Context<Self>) {
+    fn open_new_task(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         let d = match self.view.as_str() {
             "today" => day(0),
             "tomorrow" | "next" => day(1),
@@ -295,7 +330,7 @@ impl Hina {
         let mut task = json!({
             "id": uid(),
             "project": project,
-            "title": title,
+            "title": "",
             "priority": 4,
             "day": d,
             "sortOrder": format!("{:016x}", chrono::Utc::now().timestamp_millis())
@@ -303,15 +338,7 @@ impl Hina {
         if let Some(tag) = self.view.strip_prefix("tag:") {
             task["tags"] = json!(tag);
         }
-        let mut s = self.state.clone();
-        apply(&mut s, task, false);
-        if self.save(s) {
-            self.sync(cx);
-            if self.quick_add_mode {
-                cx.quit();
-            }
-        }
-        cx.notify();
+        self.open_task_detail(task, win, cx);
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
@@ -634,7 +661,10 @@ impl Hina {
         }
     }
 
-    fn reorder_task(&mut self, id: &str, delta: i32, cx: &mut Context<Self>) {
+    fn reorder_task_to(&mut self, dragged_id: &str, target_id: &str, cx: &mut Context<Self>) {
+        if dragged_id == target_id {
+            return;
+        }
         let now = day(0);
         let next = day(1);
         let mut visible: Vec<V> = rows(&self.state, "tasks")
@@ -647,14 +677,14 @@ impl Hina {
                 .cmp(txt(b, "sortOrder"))
                 .then_with(|| txt(a, "day").cmp(txt(b, "day")))
         });
-        let Some(pos) = visible.iter().position(|t| t["id"] == id) else {
+        let Some(from) = visible.iter().position(|t| t["id"] == dragged_id) else {
             return;
         };
-        let target = (pos as i32 + delta).clamp(0, visible.len().saturating_sub(1) as i32) as usize;
-        if target == pos {
+        let Some(to) = visible.iter().position(|t| t["id"] == target_id) else {
             return;
-        }
-        visible.swap(pos, target);
+        };
+        let moved = visible.remove(from);
+        visible.insert(to, moved);
         let mut s = self.state.clone();
         for (idx, mut t) in visible.into_iter().enumerate() {
             t["sortOrder"] = json!(format!("{idx:06}"));
@@ -663,6 +693,7 @@ impl Hina {
         if self.save(s) {
             self.sync(cx);
         }
+        cx.notify();
     }
 
     fn save_detail(&mut self, cx: &mut Context<Self>) {
@@ -794,18 +825,49 @@ impl Hina {
             return;
         }
         self.apply_and_sync(b, false, true, cx);
+        if self.quick_add_mode {
+            cx.quit();
+        }
     }
 
     fn act(&mut self, a: &str, win: &mut Window, cx: &mut Context<Self>) {
         let (op, id) = a.split_once(':').unwrap_or((a, ""));
+        if !matches!(op, "toggle_sort_menu" | "toggle_project_menu") {
+            self.sort_menu_open = false;
+            self.project_menu_open = false;
+        }
         match op {
             "nav" => {
                 self.view = id.to_owned();
                 self.screen = "list".into();
                 self.selected_task_id = None;
+                self.search_open = false;
+                self.search.clear();
+                if let Some(si) = &self.search_input {
+                    si.update(cx, |s, cx| s.set_value("", win, cx));
+                }
                 self.inputs.clear();
                 self.message.clear();
             }
+            "open_search" => {
+                self.search_open = true;
+            }
+            "close_search" => {
+                self.search_open = false;
+                self.search.clear();
+                if let Some(si) = &self.search_input {
+                    si.update(cx, |s, cx| s.set_value("", win, cx));
+                }
+            }
+            "toggle_sort_menu" => {
+                self.sort_menu_open = !self.sort_menu_open;
+                self.project_menu_open = false;
+            }
+            "toggle_project_menu" => {
+                self.project_menu_open = !self.project_menu_open;
+                self.sort_menu_open = false;
+            }
+            "new_task" => self.open_new_task(win, cx),
             "toggle_collapse" => {
                 if !self.collapsed_projects.remove(id) {
                     self.collapsed_projects.insert(id.to_owned());
@@ -818,10 +880,24 @@ impl Hina {
                 self.inputs.clear();
             }
             "sync" => self.sync(cx),
-            "settings" => self.open_settings(win, cx),
+            "settings" => {
+                self.search_open = false;
+                self.search.clear();
+                self.open_settings(win, cx);
+            }
             "theme" => {
                 self.local_cfg.theme = id.to_owned();
                 self.store.save_local_settings(&self.local_cfg);
+                let dark = theme::is_dark(ThemePref::from_str(&self.local_cfg.theme));
+                Theme::change(
+                    if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    Some(win),
+                    cx,
+                );
             }
             "lang" => {
                 self.local_cfg.language = id.to_owned();
@@ -1425,8 +1501,6 @@ impl Hina {
                     self.apply_and_sync(t, false, was_selected, cx);
                 }
             }
-            "move_up" => self.reorder_task(id, -1, cx),
-            "move_down" => self.reorder_task(id, 1, cx),
             "pick" => self.draft["project"] = json!(id),
             "priority" => self.draft["priority"] = json!(id.parse::<u8>().unwrap_or(4)),
             "task_color" => self.draft["color"] = json!(id),
@@ -1520,15 +1594,88 @@ impl Hina {
             .id(SharedString::from(k.clone()))
             .flex_shrink_0()
             .cursor_pointer()
-            .rounded_md()
-            .px_2p5()
+            .rounded_lg()
+            .px_3()
             .py_1p5()
             .text_sm()
+            .border_1()
+            .border_color(rgb(if active { pal.accent } else { pal.border }))
             .bg(rgb(if active { pal.active_bg } else { pal.card_bg }))
             .text_color(rgb(if active { pal.accent } else { pal.ink }))
             .hover(move |x| x.bg(rgb(pal.card_hover)))
             .child(label.into())
             .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)))
+    }
+
+    fn icon_btn(
+        &self,
+        key: &str,
+        icon_path: &'static str,
+        size_px: f32,
+        color: u32,
+        pal: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let k = key.to_string();
+        div()
+            .id(SharedString::from(k.clone()))
+            .flex_shrink_0()
+            .w(px(34.))
+            .h(px(34.))
+            .rounded_full()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |x| x.bg(rgb(pal.card_hover)))
+            .child(icons::icon(icon_path, size_px, color))
+            .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)))
+    }
+
+    fn drawer_row(
+        &self,
+        key: &str,
+        selected: bool,
+        badge: Option<usize>,
+        indent: bool,
+        pal: Palette,
+        cx: &Context<Self>,
+        content: Div,
+    ) -> impl IntoElement {
+        let k = key.to_string();
+        let mut el = div()
+            .id(SharedString::from(k.clone()))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .rounded_lg()
+            .cursor_pointer()
+            .pl(px(if indent { 26. } else { 10. }))
+            .pr(px(10.))
+            .py(px(6.))
+            .text_sm()
+            .when(selected, |d| {
+                d.bg(rgb(pal.active_bg))
+                    .text_color(rgb(pal.accent))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!selected, |d| {
+                d.text_color(rgb(pal.ink))
+                    .hover(move |x| x.bg(rgb(pal.card_hover)))
+            })
+            .child(content.flex_1().min_w_0())
+            .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
+        if let Some(cnt) = badge.filter(|n| *n > 0) {
+            el = el.child(
+                div()
+                    .ml_2()
+                    .text_xs()
+                    .text_color(rgb(if selected { pal.accent } else { pal.muted }))
+                    .child(cnt.to_string()),
+            );
+        }
+        el
     }
 
     fn nav_count(&self, view: &str, now: &str, next: &str) -> usize {
@@ -1539,64 +1686,89 @@ impl Hina {
     }
 
     fn render_sidebar(&self, pal: Palette, now: &str, next: &str, cx: &Context<Self>) -> Div {
-        let mut sidebar = column()
-            .w(px(244.))
-            .h_full()
-            .flex_shrink_0()
-            .p_3()
-            .border_r_1()
-            .border_color(rgb(pal.border))
-            .bg(rgb(pal.sidebar_bg))
-            .child(
-                row()
-                    .px_2()
-                    .py_2()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(pal.accent))
-                            .child("Hina"),
-                    )
-                    .child(self.btn("sync", if self.busy { "…" } else { "↻" }, false, pal, cx)),
-            );
+        let width = self.local_cfg.sidebar_width.clamp(190., 420.);
+        let online = self.session.is_some();
+        let pending_count = rows(&self.state, "pending").len();
 
-        if let Some(search_inp) = &self.search_input {
-            sidebar = sidebar.child(Input::new(search_inp));
+        let mut header = row()
+            .w_full()
+            .pl(px(10.))
+            .pr(px(2.))
+            .py(px(6.))
+            .gap_1()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(pal.accent))
+                    .child("Hina"),
+            )
+            .child(self.icon_btn(
+                "sync",
+                "icons/refresh.svg",
+                18.,
+                if online { pal.muted } else { pal.border },
+                pal,
+                cx,
+            ));
+
+        if online && pending_count > 0 {
+            header = header.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal.accent))
+                    .child(pending_count.to_string()),
+            );
         }
+
+        header = header.child(div().flex_1()).child(self.icon_btn(
+            "settings",
+            "icons/settings.svg",
+            19.,
+            if self.screen == "settings" {
+                pal.accent
+            } else {
+                pal.muted
+            },
+            pal,
+            cx,
+        ));
 
         let mut menu = column()
             .id("navigation")
             .flex_1()
             .overflow_y_scroll()
-            .gap_1();
+            .gap(px(2.));
+
         for (k, icon, label_id) in NAV {
             let cnt = self.nav_count(k, now, next);
-            let title = if cnt > 0 && *k != "completed" {
-                format!("{icon} {}   ({cnt})", self.t(*label_id))
-            } else {
-                format!("{icon} {}", self.t(*label_id))
-            };
-            menu = menu.child(self.btn(
+            let is_sel = self.screen == "list" && self.view == *k;
+            let badge = if *k == "completed" { None } else { Some(cnt) };
+            menu = menu.child(self.drawer_row(
                 &format!("nav:{k}"),
-                title,
-                self.screen == "list" && self.view == *k,
+                is_sel,
+                badge,
+                false,
                 pal,
                 cx,
+                div().child(format!("{icon} {}", self.t(*label_id))),
             ));
         }
 
-        // Projects tree (collapsible, hidden inbox/date excluded!)
-        menu = menu.child(
-            div()
-                .mt_3()
-                .px_2()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(pal.muted))
-                .child(self.t(10).to_owned()),
-        );
+        // Projects section (matches Android compact drawer 1-to-1)
+        menu = menu
+            .child(div().my(px(6.)).h(px(1.)).w_full().bg(rgb(pal.border)))
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(2.))
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(pal.muted))
+                    .child(self.t(10).to_owned()),
+            );
+
         let all_projects: Vec<&V> = rows(&self.state, "projects")
             .iter()
             .filter(|p| !is_hidden_project(&self.state, p))
@@ -1616,53 +1788,72 @@ impl Hina {
                 .collect();
             let collapsed = self.collapsed_projects.contains(pid);
             let cnt = self.nav_count(pid, now, next);
-            let mut item_row = row().gap_1();
+            let is_sel = self.screen == "list" && self.view == pid;
+
+            let mut label_row = row().gap_1p5();
             if !children.is_empty() {
-                item_row = item_row.child(self.btn(
-                    &format!("toggle_collapse:{pid}"),
-                    if collapsed { "▸" } else { "▾" },
-                    false,
-                    pal,
-                    cx,
-                ));
+                let ck = format!("toggle_collapse:{pid}");
+                label_row = label_row.child(
+                    div()
+                        .id(SharedString::from(ck.clone()))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(pal.muted))
+                        .child(if collapsed { "▸" } else { "▾" })
+                        .on_click(cx.listener(move |h, _, w, cx| h.act(&ck, w, cx))),
+                );
             }
-            let dot = theme::parse_hex_color(txt(p, "color"));
-            let label = if cnt > 0 {
-                format!("{} {} ({cnt})", txt(p, "icon"), txt(p, "name"))
-            } else {
-                format!("{} {}", txt(p, "icon"), txt(p, "name"))
-            };
-            let btn = div().flex_1().child(self.btn(
+            if let Some(c) = theme::parse_hex_color(txt(p, "color")) {
+                label_row = label_row.child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(c)));
+            }
+            label_row = label_row.child(format!("{} {}", txt(p, "icon"), txt(p, "name")));
+
+            menu = menu.child(self.drawer_row(
                 &format!("nav:{pid}"),
-                label,
-                self.screen == "list" && self.view == pid,
+                is_sel,
+                Some(cnt),
+                false,
                 pal,
                 cx,
+                label_row,
             ));
-            if let Some(c) = dot {
-                item_row = item_row.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(c)));
-            }
-            menu = menu.child(item_row.child(btn));
+
             if !collapsed {
                 for ch in children {
                     let cid = txt(ch, "id");
                     let ccnt = self.nav_count(cid, now, next);
-                    let clabel = if ccnt > 0 {
-                        format!("    {} {} ({ccnt})", txt(ch, "icon"), txt(ch, "name"))
-                    } else {
-                        format!("    {} {}", txt(ch, "icon"), txt(ch, "name"))
-                    };
-                    menu = menu.child(self.btn(
+                    let ch_sel = self.screen == "list" && self.view == cid;
+                    let mut ch_row = row().gap_1p5();
+                    if let Some(c) = theme::parse_hex_color(txt(ch, "color")) {
+                        ch_row = ch_row.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(c)));
+                    }
+                    ch_row = ch_row.child(format!("{} {}", txt(ch, "icon"), txt(ch, "name")));
+                    menu = menu.child(self.drawer_row(
                         &format!("nav:{cid}"),
-                        clabel,
-                        self.screen == "list" && self.view == cid,
+                        ch_sel,
+                        Some(ccnt),
+                        true,
                         pal,
                         cx,
+                        ch_row,
                     ));
                 }
             }
         }
-        menu = menu.child(self.btn("project", self.t(12).to_owned(), false, pal, cx));
+
+        menu = menu.child(
+            self.drawer_row(
+                "project",
+                false,
+                None,
+                false,
+                pal,
+                cx,
+                div()
+                    .text_color(rgb(pal.accent))
+                    .child(self.t(12).to_owned()),
+            ),
+        );
 
         // Tags section
         let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -1675,34 +1866,42 @@ impl Hina {
             }
         }
         if !tag_counts.is_empty() {
-            menu = menu.child(
-                div()
-                    .mt_3()
-                    .px_2()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(pal.muted))
-                    .child(self.t(11).to_owned()),
-            );
+            menu = menu
+                .child(div().my(px(6.)).h(px(1.)).w_full().bg(rgb(pal.border)))
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(2.))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(pal.muted))
+                        .child(self.t(11).to_owned()),
+                );
             for (tg, cnt) in tag_counts {
                 let key = format!("tag:{tg}");
-                menu = menu.child(self.btn(
+                let is_sel = self.screen == "list" && self.view == key;
+                menu = menu.child(self.drawer_row(
                     &format!("nav:{key}"),
-                    format!("#{tg} ({cnt})"),
-                    self.screen == "list" && self.view == key,
+                    is_sel,
+                    Some(cnt),
+                    false,
                     pal,
                     cx,
+                    div().child(format!("#{tg}")),
                 ));
             }
         }
 
-        sidebar.child(menu).child(self.btn(
-            "settings",
-            format!("⚙ {}", self.t(13)),
-            self.screen == "settings",
-            pal,
-            cx,
-        ))
+        column()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .px(px(10.))
+            .py(px(8.))
+            .gap_1()
+            .bg(rgb(pal.sidebar_bg))
+            .child(header)
+            .child(menu)
     }
 
     fn render_detail_pane(&self, pal: Palette, cx: &Context<Self>) -> Stateful<Div> {
@@ -1727,7 +1926,7 @@ impl Hina {
                         .text_base()
                         .child(self.t(27).to_owned()),
                 )
-                .child(self.btn("close_detail", "×", false, pal, cx)),
+                .child(self.icon_btn("close_detail", "icons/close.svg", 17., pal.muted, pal, cx)),
         );
 
         // Title
@@ -2097,77 +2296,78 @@ impl Hina {
     }
 
     fn render_settings(&self, pal: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        let mut view = column().id("settings").flex_1().overflow_y_scroll().gap_4();
-
-        view = view.child(
-            row()
-                .justify_between()
-                .child(
-                    div()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
-                        .child(self.t(13).to_owned()),
-                )
-                .child(self.btn("back", self.t(113).to_owned(), false, pal, cx)),
-        );
+        let mut view = column()
+            .id("settings")
+            .flex_1()
+            .overflow_y_scroll()
+            .gap_3()
+            .pb_6();
 
         // Appearance & Language
-        view = view
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .child(self.t(88).to_owned()),
-            )
-            .child(
-                row()
-                    .child(div().w(px(90.)).text_sm().child(self.t(89).to_owned()))
-                    .child(self.btn(
-                        "theme:auto",
-                        self.t(90).to_owned(),
-                        self.local_cfg.theme == "auto",
-                        pal,
-                        cx,
-                    ))
-                    .child(self.btn(
-                        "theme:light",
-                        self.t(91).to_owned(),
-                        self.local_cfg.theme == "light",
-                        pal,
-                        cx,
-                    ))
-                    .child(self.btn(
-                        "theme:dark",
-                        self.t(92).to_owned(),
-                        self.local_cfg.theme == "dark",
-                        pal,
-                        cx,
-                    )),
-            )
-            .child(
-                row()
-                    .child(div().w(px(90.)).text_sm().child(self.t(93).to_owned()))
-                    .child(self.btn(
-                        "lang:auto",
-                        self.t(94).to_owned(),
-                        self.local_cfg.language == "auto",
-                        pal,
-                        cx,
-                    ))
-                    .child(self.btn(
-                        "lang:en",
-                        "English",
-                        self.local_cfg.language == "en",
-                        pal,
-                        cx,
-                    ))
-                    .child(self.btn(
-                        "lang:ru",
-                        "Русский",
-                        self.local_cfg.language == "ru",
-                        pal,
-                        cx,
-                    )),
-            );
+        view = view.child(
+            column()
+                .p_4()
+                .rounded_xl()
+                .bg(rgb(pal.card_bg))
+                .border_1()
+                .border_color(rgb(pal.border))
+                .gap_3()
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .child(self.t(88).to_owned()),
+                )
+                .child(
+                    row()
+                        .child(div().w(px(90.)).text_sm().child(self.t(89).to_owned()))
+                        .child(self.btn(
+                            "theme:auto",
+                            self.t(90).to_owned(),
+                            self.local_cfg.theme == "auto",
+                            pal,
+                            cx,
+                        ))
+                        .child(self.btn(
+                            "theme:light",
+                            self.t(91).to_owned(),
+                            self.local_cfg.theme == "light",
+                            pal,
+                            cx,
+                        ))
+                        .child(self.btn(
+                            "theme:dark",
+                            self.t(92).to_owned(),
+                            self.local_cfg.theme == "dark",
+                            pal,
+                            cx,
+                        )),
+                )
+                .child(
+                    row()
+                        .child(div().w(px(90.)).text_sm().child(self.t(93).to_owned()))
+                        .child(self.btn(
+                            "lang:auto",
+                            self.t(94).to_owned(),
+                            self.local_cfg.language == "auto",
+                            pal,
+                            cx,
+                        ))
+                        .child(self.btn(
+                            "lang:en",
+                            "English",
+                            self.local_cfg.language == "en",
+                            pal,
+                            cx,
+                        ))
+                        .child(self.btn(
+                            "lang:ru",
+                            "Русский",
+                            self.local_cfg.language == "ru",
+                            pal,
+                            cx,
+                        )),
+                ),
+        );
 
         // Account & Server + Domain Change
         view = view.child(
@@ -2383,20 +2583,108 @@ impl Render for Hina {
         let next = day(1);
         let sidebar = self.render_sidebar(pal, &now, &next, cx);
 
+        let cur_project = rows(&self.state, "projects")
+            .iter()
+            .find(|p| p["id"] == self.view)
+            .cloned();
+        let sort_mode = self.state["preferences"]["sortMode"]
+            .as_str()
+            .unwrap_or("manual")
+            .to_owned();
+
+        let screen_title = match self.screen.as_str() {
+            "settings" => self.t(13).to_owned(),
+            "project" => self.t(12).trim_start_matches("+ ").to_owned(),
+            "subproject" => self.t(19).trim_start_matches("+ ").to_owned(),
+            "edit_project" => self.t(21).to_owned(),
+            "share" => self.t(20).to_owned(),
+            "preview" => "ICS".into(),
+            _ => self.label(&self.view),
+        };
+
+        // Top bar (1-to-1 with Android: section title + search magnifier left of sort icon + optional project ⋮)
+        let top_bar = if self.screen == "list" && self.search_open {
+            let mut bar = row()
+                .w_full()
+                .px_3()
+                .py_1()
+                .rounded_xl()
+                .bg(rgb(pal.card_bg))
+                .border_1()
+                .border_color(rgb(pal.border))
+                .gap_2()
+                .child(icons::icon("icons/search.svg", 18., pal.muted));
+            if let Some(si) = &self.search_input {
+                bar = bar.child(div().flex_1().child(Input::new(si)));
+            }
+            bar.child(self.icon_btn("close_search", "icons/close.svg", 18., pal.muted, pal, cx))
+        } else {
+            let mut bar = row().w_full().py_1().gap_2();
+            if self.screen != "list" {
+                bar = bar.child(self.icon_btn("back", "icons/back.svg", 19., pal.ink, pal, cx));
+            }
+            bar = bar.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(pal.ink))
+                    .child(screen_title),
+            );
+            if self.screen == "list" {
+                bar = bar
+                    .child(self.icon_btn("open_search", "icons/search.svg", 19., pal.ink, pal, cx))
+                    .child(self.icon_btn(
+                        "toggle_sort_menu",
+                        "icons/sort.svg",
+                        19.,
+                        if self.sort_menu_open {
+                            pal.accent
+                        } else {
+                            pal.ink
+                        },
+                        pal,
+                        cx,
+                    ));
+                if cur_project.is_some() {
+                    bar = bar.child(self.icon_btn(
+                        "toggle_project_menu",
+                        "icons/more.svg",
+                        19.,
+                        if self.project_menu_open {
+                            pal.accent
+                        } else {
+                            pal.ink
+                        },
+                        pal,
+                        cx,
+                    ));
+                }
+            }
+            bar
+        };
+
         let mut center = column()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .p_5()
-            .gap_3()
-            .bg(rgb(pal.main_bg));
+            .px_5()
+            .pt_3()
+            .pb_3()
+            .gap_2()
+            .bg(rgb(pal.main_bg))
+            .child(top_bar);
 
         if let Some(task) = rows(&self.state, "drafts").first() {
             center = center.child(
                 row()
                     .p_2()
-                    .rounded_md()
+                    .rounded_xl()
                     .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
                     .child(div().flex_1().text_sm().child(format!(
                         "{} · {}",
                         self.t(104),
@@ -2409,7 +2697,7 @@ impl Render for Hina {
             center = center.child(
                 div()
                     .p_2()
-                    .rounded_md()
+                    .rounded_xl()
                     .bg(rgb(pal.active_bg))
                     .text_sm()
                     .text_color(rgb(pal.accent))
@@ -2428,9 +2716,6 @@ impl Render for Hina {
         if self.screen == "settings" {
             center = center.child(self.render_settings(pal, cx));
         } else if self.screen == "list" {
-            let sort_mode = self.state["preferences"]["sortMode"]
-                .as_str()
-                .unwrap_or("manual");
             let mut tasks: Vec<&V> = rows(&self.state, "tasks")
                 .iter()
                 .filter(|t| {
@@ -2444,7 +2729,7 @@ impl Render for Hina {
                     }
                 })
                 .collect();
-            match sort_mode {
+            match sort_mode.as_str() {
                 "priority" => {
                     tasks.sort_by_key(|t| (t["priority"].as_i64().unwrap_or(4), txt(t, "day")))
                 }
@@ -2459,101 +2744,35 @@ impl Render for Hina {
                 }),
             }
 
-            let cur_project = rows(&self.state, "projects")
-                .iter()
-                .find(|p| p["id"] == self.view);
-            let header = if self.search.is_empty() {
-                self.label(&self.view)
-            } else {
-                format!("🔍 {}", self.search)
-            };
+            let mut list = column()
+                .flex_1()
+                .id("tasks")
+                .overflow_y_scroll()
+                .gap(px(6.))
+                .pb(px(84.));
 
-            let mut title_bar = row().flex_wrap().child(
-                div()
-                    .flex_1()
-                    .font_weight(FontWeight::BOLD)
-                    .text_2xl()
-                    .child(header),
-            );
-            if let Some(proj) = cur_project {
-                if proj["shared"] != true {
-                    let showing = proj["showCompleted"] == true;
-                    title_bar = title_bar.child(self.btn(
-                        "toggle_show_completed",
-                        if showing {
-                            self.t(18).to_owned()
-                        } else {
-                            self.t(17).to_owned()
-                        },
-                        showing,
-                        pal,
-                        cx,
-                    ));
-                }
-                title_bar = title_bar
-                    .child(self.btn("edit_project", self.t(21).to_owned(), false, pal, cx))
-                    .child(self.btn("subproject", self.t(19).to_owned(), false, pal, cx));
-                if self.session.is_some() {
-                    title_bar =
-                        title_bar.child(self.btn("share", self.t(20).to_owned(), false, pal, cx));
-                }
-                title_bar = title_bar.child(self.btn(
-                    "delete_project",
-                    self.t(22).to_owned(),
-                    false,
-                    pal,
-                    cx,
-                ));
-            }
-            let next_sort = match sort_mode {
-                "manual" => ("date", 23),
-                "date" => ("priority", 24),
-                "priority" => ("title", 25),
-                _ => ("manual", 26),
-            };
-            title_bar = title_bar.child(self.btn(
-                &format!("sort:{}", next_sort.0),
-                self.t(next_sort.1).to_owned(),
-                false,
-                pal,
-                cx,
-            ));
-
-            center =
-                center
-                    .child(title_bar)
-                    .child(div().text_xs().text_color(rgb(pal.muted)).child(format!(
-                        "{now}  ·  {}  ·  {} {}",
-                        tasks.len(),
-                        self.t(103),
-                        rows(&self.state, "pending").len()
-                    )));
-
-            // Inline quick task creation bar (Planify style!)
-            if self.view != "completed" && self.view != "trash" {
-                if let Some(qi) = &self.quick_input {
-                    center = center.child(Input::new(qi));
-                }
-            }
-
-            let mut list = column().flex_1().id("tasks").overflow_y_scroll().gap_1();
             if tasks.is_empty() {
                 list = list.child(
                     div()
                         .py_8()
+                        .text_sm()
                         .text_color(rgb(pal.muted))
                         .child(self.t(16).to_owned()),
                 );
             }
+
+            let is_manual = sort_mode == "manual";
             let mut group = None;
             for t in tasks {
-                let id = txt(t, "id");
+                let id = txt(t, "id").to_owned();
+                let title_str = txt(t, "title").to_owned();
                 let late =
                     !txt(t, "day").is_empty() && txt(t, "day") < now.as_str() && t["done"] != true;
                 if self.view == "today" && self.search.is_empty() && group != Some(late) {
                     list = list.child(
                         div()
                             .mt_2()
+                            .mb_0p5()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(if late { pal.danger } else { pal.ink }))
@@ -2621,22 +2840,23 @@ impl Render for Hina {
                 }
 
                 let target = format!("edit:{id}");
-                let is_selected = self.selected_task_id.as_deref() == Some(id);
+                let is_selected = self.selected_task_id.as_deref() == Some(id.as_str());
                 let check_key = format!("check:{id}");
                 let check_btn = div()
                     .id(SharedString::from(check_key.clone()))
-                    .w(px(24.))
-                    .h(px(24.))
-                    .rounded_full()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(6.))
                     .border_2()
                     .border_color(rgb(if done { strike } else { prio_col }))
+                    .when(done, |d| d.bg(rgb(strike)))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_xs()
-                    .text_color(rgb(if done { strike } else { prio_col }))
-                    .child(if done { "✓" } else { "" })
+                    .when(done, |d| {
+                        d.child(icons::icon("icons/check.svg", 13., 0xffffff))
+                    })
                     .on_click(cx.listener(move |h, _, w, cx| h.act(&check_key, w, cx)));
 
                 let mut title_line = row().gap_2();
@@ -2646,8 +2866,9 @@ impl Render for Hina {
                 }
                 title_line = title_line.child(
                     div()
+                        .font_weight(FontWeight::MEDIUM)
                         .when(done, |x| x.line_through().text_color(rgb(strike)))
-                        .child(txt(t, "title").to_owned()),
+                        .child(title_str.clone()),
                 );
                 if done && !by.is_empty() {
                     title_line = title_line.child(
@@ -2679,36 +2900,208 @@ impl Render for Hina {
                     })
                     .on_click(cx.listener(move |h, _, w, cx| h.act(&target, w, cx)));
 
-                let mut row_el = row()
+                let card_id = format!("task-card:{id}");
+                let drag_id = id.clone();
+                let drop_id = id.clone();
+                let ghost_title = title_str.clone();
+                let mut card = row()
+                    .id(SharedString::from(card_id))
+                    .w_full()
                     .px_3()
-                    .py_2()
-                    .rounded_md()
+                    .py_2p5()
+                    .gap_3()
+                    .rounded_xl()
                     .bg(rgb(if is_selected {
                         pal.active_bg
                     } else {
-                        pal.main_bg
+                        pal.card_bg
                     }))
-                    .border_b_1()
-                    .border_color(rgb(pal.border))
+                    .border_1()
+                    .border_color(rgb(if is_selected { pal.accent } else { pal.border }))
+                    .hover(move |s| {
+                        if is_selected {
+                            s
+                        } else {
+                            s.bg(rgb(pal.card_hover))
+                        }
+                    })
                     .child(check_btn)
                     .child(task_body);
 
-                if sort_mode == "manual" {
-                    row_el = row_el
-                        .child(self.btn(&format!("move_up:{id}"), "↑", false, pal, cx))
-                        .child(self.btn(&format!("move_down:{id}"), "↓", false, pal, cx));
+                if is_manual {
+                    card = card
+                        .on_drag(
+                            DraggedTask {
+                                id: drag_id,
+                                title: ghost_title,
+                            },
+                            move |dragged, _, _, cx| {
+                                let t = dragged.title.clone();
+                                cx.new(|_| DragGhost {
+                                    title: t,
+                                    bg: pal.card_bg,
+                                    fg: pal.ink,
+                                    border: pal.accent,
+                                })
+                            },
+                        )
+                        .drag_over::<DraggedTask>(move |style, _, _, _| {
+                            style.border_t_2().border_color(rgb(pal.accent))
+                        })
+                        .on_drop(cx.listener(move |h, dragged: &DraggedTask, _, cx| {
+                            h.reorder_task_to(&dragged.id, &drop_id, cx);
+                        }));
                 }
-                list = list.child(row_el);
+
+                list = list.child(card);
             }
             center = center.child(list);
+
+            // Floating circular '+' FAB at bottom-right (1-to-1 with Android)
+            if !bound(&self.state, "inbox").is_empty() {
+                center = center.child(
+                    div()
+                        .id("fab-new-task")
+                        .absolute()
+                        .bottom_5()
+                        .right_5()
+                        .w(px(52.))
+                        .h(px(52.))
+                        .rounded_full()
+                        .bg(rgb(pal.accent))
+                        .shadow_lg()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon("icons/plus.svg", 24., 0xffffff))
+                        .on_click(cx.listener(|h, _, w, cx| h.act("new_task", w, cx))),
+                );
+            }
+
+            // Floating Sort dropdown menu
+            if self.sort_menu_open {
+                let mut menu = column()
+                    .id("sort-menu")
+                    .absolute()
+                    .top(px(52.))
+                    .right(px(if cur_project.is_some() { 54. } else { 20. }))
+                    .w(px(196.))
+                    .p_1p5()
+                    .gap(px(2.))
+                    .rounded_xl()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .shadow_lg();
+                for (mode, label_id) in [
+                    ("manual", 23),
+                    ("date", 24),
+                    ("priority", 25),
+                    ("title", 26),
+                ] {
+                    let active = sort_mode == mode;
+                    let k = format!("sort:{mode}");
+                    let mut item = row()
+                        .id(SharedString::from(format!("sort-opt:{mode}")))
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(rgb(if active { pal.accent } else { pal.ink }))
+                        .hover(move |s| s.bg(rgb(pal.card_hover)))
+                        .child(div().flex_1().child(self.t(label_id).to_owned()))
+                        .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
+                    if active {
+                        item = item.child(icons::icon("icons/check.svg", 15., pal.accent));
+                    }
+                    menu = menu.child(item);
+                }
+                center = center.child(menu);
+            }
+
+            // Floating Project overflow (⋮) dropdown menu
+            if self.project_menu_open {
+                if let Some(proj) = &cur_project {
+                    let mut menu = column()
+                        .id("project-menu")
+                        .absolute()
+                        .top(px(52.))
+                        .right(px(20.))
+                        .w(px(210.))
+                        .p_1p5()
+                        .gap(px(2.))
+                        .rounded_xl()
+                        .bg(rgb(pal.card_bg))
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .shadow_lg();
+
+                    if proj["shared"] != true {
+                        let showing = proj["showCompleted"] == true;
+                        menu =
+                            menu.child(
+                                div()
+                                    .id("pm-toggle-done")
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .hover(move |s| s.bg(rgb(pal.card_hover)))
+                                    .child(if showing {
+                                        self.t(18).to_owned()
+                                    } else {
+                                        self.t(17).to_owned()
+                                    })
+                                    .on_click(cx.listener(|h, _, w, cx| {
+                                        h.act("toggle_show_completed", w, cx)
+                                    })),
+                            );
+                    }
+                    for (key, lbl_id, danger) in [
+                        ("edit_project", 21, false),
+                        ("subproject", 19, false),
+                        ("share", 20, false),
+                        ("delete_project", 22, true),
+                    ] {
+                        if key == "share" && self.session.is_none() {
+                            continue;
+                        }
+                        let k = key.to_string();
+                        menu = menu.child(
+                            div()
+                                .id(SharedString::from(format!("pm-{key}")))
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(rgb(if danger { pal.danger } else { pal.ink }))
+                                .hover(move |s| s.bg(rgb(pal.card_hover)))
+                                .child(self.t(lbl_id).to_owned())
+                                .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx))),
+                        );
+                    }
+                    center = center.child(menu);
+                }
+            }
         } else {
             // Modal screens: project / edit_project / subproject / share / preview
             let mut form = column()
                 .id("modal-form")
                 .overflow_y_scroll()
                 .flex_1()
-                .gap_3()
-                .child(row().child(self.btn("back", self.t(113).to_owned(), false, pal, cx)));
+                .p_4()
+                .rounded_xl()
+                .bg(rgb(pal.card_bg))
+                .border_1()
+                .border_color(rgb(pal.border))
+                .gap_3();
             for f in &self.inputs {
                 form = form.child(Input::new(f));
             }
@@ -2795,12 +3188,60 @@ impl Render for Hina {
                 center.child(form.child(self.btn(submit, self.t(112).to_owned(), true, pal, cx)));
         }
 
-        let mut layout = row()
+        let resizing = self.resizing_sidebar;
+        let resize_handle = div()
+            .id("sidebar-resize")
+            .w(px(5.))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .bg(rgb(pal.main_bg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|h, _, _, cx| {
+                    h.resizing_sidebar = true;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(if resizing { 2. } else { 1. }))
+                    .h_full()
+                    .bg(rgb(if resizing { pal.accent } else { pal.border })),
+            );
+
+        let mut layout = div()
+            .id("root-layout")
+            .flex()
+            .flex_row()
             .size_full()
             .gap_0()
             .text_color(rgb(pal.ink))
             .bg(rgb(pal.main_bg))
+            .on_mouse_move(cx.listener(|h, ev: &MouseMoveEvent, _, cx| {
+                if h.resizing_sidebar {
+                    let w = f32::from(ev.position.x).clamp(190., 420.);
+                    if (w - h.local_cfg.sidebar_width).abs() > 0.5 {
+                        h.local_cfg.sidebar_width = w;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|h, _, _, cx| {
+                    if h.resizing_sidebar {
+                        h.resizing_sidebar = false;
+                        h.store.save_local_settings(&h.local_cfg);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(sidebar)
+            .child(resize_handle)
             .child(center);
 
         if self.screen == "list" && self.selected_task_id.is_some() {
@@ -2812,38 +3253,40 @@ impl Render for Hina {
 
 fn main() {
     let quick_add = std::env::args().any(|a| a == "--quick-add");
-    Application::new().run(move |cx| {
-        gpui_component::init(cx);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        let cfg = Store::open().load_local_settings();
-        let bounds = Bounds::centered(
-            None,
-            size(
-                px(cfg.window_width.clamp(760., 2400.)),
-                px(cfg.window_height.clamp(520., 1600.)),
-            ),
-            cx,
-        );
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Hina".into()),
+    Application::new()
+        .with_assets(icons::HinaAssets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let cfg = Store::open().load_local_settings();
+            let bounds = Bounds::centered(
+                None,
+                size(
+                    px(cfg.window_width.clamp(760., 2400.)),
+                    px(cfg.window_height.clamp(520., 1600.)),
+                ),
+                cx,
+            );
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Hina".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |win, cx| {
-                let view = cx.new(|cx| Hina::new(quick_add, win, cx));
-                cx.new(|cx| Root::new(view, win, cx))
-            },
-        )
-        .unwrap();
-        cx.activate(true);
-    });
+                },
+                move |win, cx| {
+                    let view = cx.new(|cx| Hina::new(quick_add, win, cx));
+                    cx.new(|cx| Root::new(view, win, cx))
+                },
+            )
+            .unwrap();
+            cx.activate(true);
+        });
 }

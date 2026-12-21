@@ -1,4 +1,5 @@
-- `src/main.rs` builds the Planify-style 3-pane GPUI application (sidebar, inline quick capture, virtualized task list, side detail pane, project modal with Unicode emoji picker, and settings screen).
+- `src/main.rs` builds the Android-matched GPUI application (resizable left sidebar with compact drawer rows, top bar with collapsible search + sort/project dropdowns, drag-and-drop task cards, circular `+` FAB, side detail pane, project modal with Unicode emoji picker, and card-grouped settings).
+- `src/icons.rs` embeds inline SVG UI icons via `gpui::AssetSource`.
 - `src/store.rs` owns encrypted SQLite profile snapshots, local UI settings, synced preferences, domain-change identity verification, pending edit queues, delta sync reconciliation, and Secret Service integration.
 - `src/i18n.rs` loads `languages/English.ini` and `languages/Russian.ini` with BOM tolerance, path-traversal safety, English fallback, and Auto/manual language selection.
 - `src/theme.rs` provides Light, Dark, and System/Auto palettes, priority colors, and hex color swatches.
