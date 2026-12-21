@@ -86,11 +86,26 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
     if !project {
         route(s, &mut b)
     }
+    let local = s["id"] == "local";
     let list = s[k].as_array_mut().unwrap();
     let before = list
         .iter()
         .position(|t| t["id"] == b["id"])
         .map(|i| list.remove(i));
+    if local
+        && !project
+        && b["daily"] == true
+        && b["done"] == true
+        && before.as_ref().is_some_and(|t| t["done"] != true)
+    {
+        if let Ok(date) = txt(&b, "day").parse::<NaiveDate>() {
+            let mut next = b.clone();
+            next["id"] = json!(uid());
+            next["day"] = json!((date.max(Local::now().date_naive()) + Days::new(1)).to_string());
+            next["done"] = json!(false);
+            list.push(next);
+        }
+    }
     list.insert(0, b.clone());
     if s["id"] != "local" {
         if project {

@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder;
 mod store;
 use gpui::*;
 use gpui_component::{
@@ -157,7 +158,7 @@ impl Hina {
         if self.busy {
             return;
         }
-        let mut session = Session {
+        let session = Session {
             host: self.field(0, cx),
             token: String::new(),
         };
@@ -367,6 +368,9 @@ impl Hina {
                     if op == "edit" {
                         self.edit(t, win, cx)
                     } else {
+                        if op == "check" && t["daily"] == true && t["done"] == true {
+                            return;
+                        }
                         let key = if op == "check" { "done" } else { "deleted" };
                         t[key] = json!(t[key] != true);
                         self.apply(t, false, cx)
@@ -602,13 +606,25 @@ impl Render for Hina {
                     self.label(txt(t, "project"))
                 );
                 let done = t["done"] == true;
+                let by = txt(t, "byName");
+                let subtitle = if done && !by.is_empty() {
+                    format!("{subtitle} · {by}")
+                } else {
+                    subtitle
+                };
+                let strike = if by.is_empty() {
+                    MUTED
+                } else {
+                    [0x9567b8, 0xbf603f, 0x33766a, 0x4177bc]
+                        [by.bytes().map(usize::from).sum::<usize>() % 4]
+                };
                 let task = column()
                     .flex_1()
                     .id(SharedString::from(target.clone()))
                     .cursor_pointer()
                     .child(
                         div()
-                            .when(done, |x| x.line_through().text_color(rgb(MUTED)))
+                            .when(done, |x| x.line_through().text_color(rgb(strike)))
                             .child(txt(t, "title").to_string()),
                     )
                     .child(
