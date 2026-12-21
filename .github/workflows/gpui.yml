@@ -1,5 +1,6 @@
 name: GPUI client checks
 on:
+  workflow_dispatch:
   push:
     branches: [dev]
     paths-ignore: ['docs/**', 'chit/**', 'README.md', 'assets/**', 'VERSION', 'renovate.json', '.trivyignore.yaml', '.github/**']
@@ -37,12 +38,78 @@ jobs:
           chmod +x tool
           bash packaging/appimage.sh target/debug/hina-desktop tool runtime Hina-x86_64.AppImage
           xvfb-run -a bash tests/window.sh ./Hina-x86_64.AppImage --appimage-extract-and-run
-      - if: always() && github.event_name == 'push'
+          sha256sum Hina-x86_64.AppImage > Hina-x86_64.AppImage.sha256
+      - if: github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Hina-linux-check
+          name: Hina-linux-dev
           path: |
             Hina-x86_64.AppImage
+            Hina-x86_64.AppImage.sha256
             window.png
           if-no-files-found: error
           retention-days: 3
+
+  draft:
+    needs: native
+    if: github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    concurrency:
+      group: distribution-uploads
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Hina-linux-dev
+          path: dist
+          digest-mismatch: error
+      - name: Publish untagged development draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          head_sha=$(gh api "repos/$REPO/git/ref/heads/dev" --jq '.object.sha')
+          test "$head_sha" = "$SOURCE_SHA"
+          expected_sha=$(cut -d' ' -f1 dist/Hina-x86_64.AppImage.sha256)
+          actual_sha=$(sha256sum dist/Hina-x86_64.AppImage | cut -d' ' -f1)
+          test "$expected_sha" = "$actual_sha"
+
+          # Find or create the untagged development draft release.
+          draft_id=$(gh api "repos/$REPO/releases?per_page=30" \
+            --jq '.[] | select(.draft == true and (.tag_name == "" or .tag_name == null)) | .id' | head -n1 || true)
+          body=$(printf 'Development build from `dev` commit `%s`.\n\n- Asset: `Hina-x86_64.AppImage`\n- SHA-256: `%s`\n' "$SOURCE_SHA" "$actual_sha")
+          if [ -z "$draft_id" ]; then
+            draft_id=$(gh api -X POST "repos/$REPO/releases" \
+              -f name="Development build" \
+              -f body="$body" \
+              -F draft=true \
+              --jq '.id')
+          else
+            gh api -X PATCH "repos/$REPO/releases/$draft_id" \
+              -f name="Development build" \
+              -f body="$body" \
+              -F draft=true >/dev/null
+            # Remove stale assets before uploading fresh build.
+            for aid in $(gh api "repos/$REPO/releases/$draft_id/assets" --jq '.[].id'); do
+              gh api -X DELETE "repos/$REPO/releases/assets/$aid" >/dev/null
+            done
+          fi
+
+          upload_url=$(gh api "repos/$REPO/releases/$draft_id" --jq '.upload_url' | sed 's/{?name,label}//')
+          uploaded_digest=$(curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/octet-stream" \
+            --data-binary "@dist/Hina-x86_64.AppImage" \
+            "$upload_url?name=Hina-x86_64.AppImage" | jq -r '.digest // ""')
+          if [ -n "$uploaded_digest" ]; then
+            test "$uploaded_digest" = "sha256:$actual_sha"
+          fi
+          gh api "repos/$REPO/releases/$draft_id" --jq '"Draft URL: \(.html_url)"'
