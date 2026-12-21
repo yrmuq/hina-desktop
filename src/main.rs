@@ -1,5 +1,6 @@
 mod ics;
 mod notifications;
+mod photos;
 mod repeats;
 mod vault;
 use gpui::prelude::FluentBuilder;
@@ -39,6 +40,7 @@ struct Hina {
     session: Option<Session>,
     seed: String,
     search: String,
+    preview: Option<std::sync::Arc<gpui::Image>>,
 }
 fn row() -> Div {
     div().flex().flex_row().items_center().gap_2()
@@ -120,6 +122,7 @@ impl Hina {
             session: None,
             seed: String::new(),
             search: String::new(),
+            preview: None,
         }
     }
     fn tr(&self, en: &'static str, ru: &'static str) -> &'static str {
@@ -171,6 +174,7 @@ impl Hina {
         };
         self.busy = true;
         let state = self.state.clone();
+        let photos = self.store.1.clone();
         let n = batch(&state).len();
         let p = rows(&state, "create").len();
         cx.spawn(async move |this, cx| {
@@ -180,7 +184,7 @@ impl Hina {
                 .spawn(async move {
                     let result = session
                         .renew(txt(&state, "id"))
-                        .and_then(|_| session.sync(&state));
+                        .and_then(|_| session.sync(&state, &photos));
                     (result, session)
                 })
                 .await;
@@ -271,6 +275,7 @@ impl Hina {
         .detach();
     }
     fn back(&mut self) {
+        self.preview = None;
         self.screen = "list".into();
         self.inputs.clear();
         self.seed.clear();
@@ -313,6 +318,11 @@ impl Hina {
                     false,
                 ),
                 (self.tr("New subtask", "Новая подзадача"), "", false),
+                (
+                    self.tr("Image URL (HTTPS)", "Ссылка на изображение (HTTPS)"),
+                    "",
+                    false,
+                ),
             ],
             win,
             cx,
@@ -322,6 +332,103 @@ impl Hina {
     fn act(&mut self, a: &str, win: &mut Window, cx: &mut Context<Self>) {
         let (op, id) = a.split_once(':').unwrap_or((a, ""));
         match op {
+            "photos" if !self.busy => {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some("JPEG / PNG / WebP".into()),
+                });
+                let photos = self.store.1.clone();
+                let profile = txt(&self.state, "id").to_owned();
+                let task = self.draft["id"].clone();
+                let space = 100usize.saturating_sub(rows(&self.draft, "images").len());
+                self.busy = true;
+                cx.spawn(async move |this, cx| {
+                    let paths = rx
+                        .await
+                        .ok()
+                        .and_then(|v| v.ok())
+                        .flatten()
+                        .unwrap_or_default();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { photos.stage(&profile, paths, space) })
+                        .await;
+                    let _ = this.update(cx, |h, cx| {
+                        h.busy = false;
+                        if h.screen == "edit" && h.draft["id"] == task {
+                            match result {
+                                Ok(files) => {
+                                    let mut images = rows(&h.draft, "images").to_vec();
+                                    images.extend(files);
+                                    h.draft["images"] = json!(images);
+                                    h.message.clear();
+                                }
+                                Err(e) => h.message = e,
+                            }
+                        }
+                        cx.notify()
+                    });
+                })
+                .detach();
+            }
+            "viewphoto" if !self.busy => {
+                let Some(item) = id
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| rows(&self.draft, "images").get(n))
+                    .cloned()
+                else {
+                    return;
+                };
+                let photos = self.store.1.clone();
+                let profile = txt(&self.state, "id").to_owned();
+                let task = self.draft["id"].clone();
+                let mut session = self.session.clone();
+                self.busy = true;
+                cx.spawn(async move |this, cx| {
+                    let (result, session) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let result = (|| {
+                                if item.get("uploadId").is_some() {
+                                    if let Some(s) = session.as_mut() {
+                                        s.renew(&profile)?
+                                    }
+                                }
+                                photos.preview(session.as_ref(), &profile, &item)
+                            })();
+                            (result, session)
+                        })
+                        .await;
+                    let _ = this.update(cx, |h, cx| {
+                        h.busy = false;
+                        h.session = session;
+                        if h.screen == "edit" && h.draft["id"] == task {
+                            match result {
+                                Ok(image) => {
+                                    h.preview = Some(image);
+                                    h.message.clear()
+                                }
+                                Err(e) => h.message = e,
+                            }
+                        }
+                        cx.notify()
+                    });
+                })
+                .detach();
+            }
+            "removephoto" if !self.busy => {
+                if let Some(index) = id
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n < rows(&self.draft, "images").len())
+                {
+                    self.draft["images"].as_array_mut().unwrap().remove(index);
+                    self.preview = None;
+                }
+            }
             "ics" if !self.busy && !bound(&self.state, "inbox").is_empty() => {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -537,8 +644,31 @@ impl Hina {
                     }
                 }
             }
-            "save" => {
+            "save" if !self.busy => {
                 let mut b = self.draft.clone();
+                let link = self.field(9, cx);
+                let link = link.trim();
+                if !link.is_empty() {
+                    let mut images = rows(&b, "images").to_vec();
+                    if images.len() >= 100
+                        || !url::Url::parse(link).is_ok_and(|u| {
+                            u.scheme() == "https"
+                                && u.username().is_empty()
+                                && u.password().is_none()
+                        })
+                    {
+                        self.message = self
+                            .tr(
+                                "Check image URL or limit",
+                                "Проверь ссылку и число изображений",
+                            )
+                            .into();
+                        cx.notify();
+                        return;
+                    }
+                    images.push(json!({"url":link}));
+                    b["images"] = json!(images);
+                }
                 for (i, k) in [
                     "title",
                     "day",
@@ -937,6 +1067,39 @@ impl Render for Hina {
                         ));
                     }
                     form = form.child(choices).child(options).child(periods);
+                    form = form.child(self.button(
+                        "photos",
+                        self.tr("+ Photos", "+ Изображения"),
+                        false,
+                        cx,
+                    ));
+                    for (n, item) in rows(&self.draft, "images").iter().enumerate() {
+                        let mut line = row();
+                        if let Some(url) = item["url"].as_str() {
+                            line = line.child(url.to_owned());
+                        } else {
+                            line = line.child(self.button(
+                                &format!("viewphoto:{n}"),
+                                format!("{} {}", self.tr("Preview", "Просмотр"), n + 1),
+                                false,
+                                cx,
+                            ));
+                        }
+                        form = form.child(line.child(self.button(
+                            &format!("removephoto:{n}"),
+                            "×",
+                            false,
+                            cx,
+                        )));
+                    }
+                    if let Some(image) = &self.preview {
+                        form = form.child(
+                            img(image.clone())
+                                .w(px(440.))
+                                .h(px(290.))
+                                .object_fit(ObjectFit::Contain),
+                        );
+                    }
                     for item in rows(&self.draft, "subtasks") {
                         let id = txt(item, "id");
                         form = form.child(

@@ -108,7 +108,7 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
                     .unwrap_or(date)
                     .to_string()
             );
-            if let Some(items) = next["subtasks"].as_array_mut() {
+            if let Some(items) = next.get_mut("subtasks").and_then(V::as_array_mut) {
                 for item in items {
                     item["done"] = json!(false)
                 }
@@ -129,7 +129,7 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
         }
     }
 }
-pub struct Store(Connection, Vault);
+pub struct Store(Connection, pub crate::photos::Photos);
 impl Store {
     pub fn open() -> Self {
         use std::os::unix::fs::PermissionsExt;
@@ -146,7 +146,10 @@ impl Store {
         let config = std::env::var("XDG_CONFIG_HOME")
             .unwrap_or_else(|_| format!("{}/.config", std::env::var("HOME").unwrap()));
         let vault = Vault::open(&std::path::Path::new(&config).join("hina"), &db);
-        Self(db, vault)
+        Self(
+            db,
+            crate::photos::Photos(std::sync::Arc::new(vault), path.join("pictures")),
+        )
     }
     pub fn load(&self, id: &str) -> V {
         self.0
@@ -157,7 +160,11 @@ impl Store {
             .unwrap()
             .map(|x| {
                 serde_json::from_slice(
-                    &self.1.decrypt(id, &x).expect("Cannot decrypt Hina profile"),
+                    &self
+                        .1
+                        .0
+                        .decrypt(id, &x)
+                        .expect("Cannot decrypt Hina profile"),
                 )
                 .expect("Invalid stored profile")
             })
@@ -175,7 +182,7 @@ impl Store {
                 "INSERT OR REPLACE INTO profiles VALUES(?1,?2)",
                 params![
                     txt(s, "id"),
-                    self.1.encrypt(txt(s, "id"), s.to_string().as_bytes())
+                    self.1.0.encrypt(txt(s, "id"), s.to_string().as_bytes())
                 ],
             )
             .is_ok()
@@ -236,11 +243,15 @@ impl Session {
             .read_json()
             .map_err(|_| "Invalid response".into())
     }
-    pub fn sync(&self, s: &V) -> Result<V, String> {
+    pub fn sync(&self, s: &V, photos: &crate::photos::Photos) -> Result<V, String> {
         for p in rows(s, "create") {
             self.call("projects", p)?;
         }
-        let changes = batch(s);
+        let prepared = batch(s)
+            .iter()
+            .map(|edit| photos.prepare(self, txt(s, "id"), edit))
+            .collect::<Result<Vec<_>, _>>()?;
+        let changes = prepared.iter().collect::<Vec<_>>();
         let mut reply = match self.call("sync", &json!({"changes":changes})) {
             Err(e) if e == "HTTP 409" => {
                 let mut blocked = Vec::new();

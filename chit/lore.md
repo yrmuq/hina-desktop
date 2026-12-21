@@ -10,3 +10,4 @@
 ## Local credentials
 
 - Keep rotating credentials in Secret Service. Use an independent per-installation key for local profile payloads so that local-only use works without a keyring. Keep account identity as authenticated data.
+- Keep file uploads outside JSON batches. Authenticate local bytes against both profile and image ID. Resume a retry with the previous upload identifier.

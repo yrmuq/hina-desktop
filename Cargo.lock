@@ -2719,10 +2719,12 @@ dependencies = [
  "chrono",
  "gpui",
  "gpui-component",
+ "image",
  "rusqlite",
  "serde",
  "serde_json",
  "ureq",
+ "url",
  "uuid",
 ]
 
