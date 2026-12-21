@@ -70,6 +70,18 @@ const NAV: &[(&str, &str, u32)] = &[
 
 fn emoji_span(em: impl Into<SharedString>, size_px: f32) -> Div {
     let text: SharedString = em.into();
+    if let Some(render_img) = fonts::emoji_image(text.as_ref()) {
+        return div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                img(render_img)
+                    .size(px(size_px))
+                    .object_fit(ObjectFit::Contain),
+            );
+    }
     if text.as_ref() == "☀️" || text.as_ref() == "☀" {
         return div()
             .flex_shrink_0()
@@ -78,9 +90,6 @@ fn emoji_span(em: impl Into<SharedString>, size_px: f32) -> Div {
             .justify_center()
             .child(img("icons/sun.png").size(px(size_px)));
     }
-    // Never set font_family("Noto Color Emoji") directly in GPUI 0.2.2:
-    // load_family() deletes any font missing ASCII 'm' from fontdb.
-    // Leaving Roboto lets cosmic-text fall back to the bundled NotoColorEmoji.ttf cleanly.
     div()
         .text_size(px(size_px))
         .line_height(px(size_px * 1.25))
@@ -2022,18 +2031,34 @@ impl Hina {
         for p in rows(&self.state, "projects") {
             let pid = txt(p, "id");
             let name = txt(p, "name");
-            let caption = if matches!(name, "date" | "inbox") {
-                self.label(name)
+            let active = self.draft["project"] == pid;
+            let k = format!("pick:{pid}");
+            let (icon_opt, text_lbl) = if matches!(name, "date" | "inbox") {
+                self.nav_parts(name)
             } else {
-                format!("{} {name}", txt(p, "icon"))
+                let ic = txt(p, "icon");
+                ((!ic.is_empty()).then(|| ic.to_owned()), name.to_owned())
             };
-            proj_row = proj_row.child(self.btn(
-                &format!("pick:{pid}"),
-                caption,
-                self.draft["project"] == pid,
-                pal,
-                cx,
-            ));
+            let mut chip = row()
+                .id(SharedString::from(k.clone()))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .rounded_lg()
+                .px_2p5()
+                .py_1()
+                .gap(px(5.))
+                .text_sm()
+                .border_1()
+                .border_color(rgb(if active { pal.accent } else { pal.border }))
+                .bg(rgb(if active { pal.active_bg } else { pal.card_bg }))
+                .text_color(rgb(if active { pal.accent } else { pal.ink }))
+                .hover(move |x| x.bg(rgb(pal.card_hover)))
+                .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
+            if let Some(ic) = icon_opt {
+                chip = chip.child(emoji_span(ic, 14.));
+            }
+            chip = chip.child(text_lbl);
+            proj_row = proj_row.child(chip);
         }
         pane = pane.child(proj_row);
 
@@ -2888,41 +2913,56 @@ impl Render for Hina {
                     })
                 };
 
-                let mut badges = Vec::new();
+                let mut meta_items: Vec<Div> = Vec::new();
                 if !txt(t, "day").is_empty() {
-                    badges.push(format!("{}{}", txt(t, "day"), count(t, &now)));
+                    meta_items.push(div().child(format!("{}{}", txt(t, "day"), count(t, &now))));
                 }
                 if !txt(t, "time").is_empty() {
-                    badges.push(txt(t, "time").to_owned());
+                    meta_items.push(div().child(txt(t, "time").to_owned()));
                 }
-                let proj_lbl = self.label(txt(t, "project"));
-                if !proj_lbl.trim().is_empty()
-                    && !matches!(txt(t, "project"), "inbox" | "date")
-                    && txt(t, "project") != self.view
-                {
-                    badges.push(proj_lbl);
+                let proj_id = txt(t, "project");
+                if !matches!(proj_id, "inbox" | "date") && proj_id != self.view {
+                    let (p_icon, p_name) = self.nav_parts(proj_id);
+                    if !p_name.trim().is_empty() {
+                        let mut pr = row().gap(px(4.));
+                        if let Some(ic) = p_icon {
+                            pr = pr.child(emoji_span(ic, 12.));
+                        }
+                        meta_items.push(pr.child(p_name));
+                    }
                 }
                 for tg in task_tags(t) {
-                    badges.push(format!("#{tg}"));
+                    meta_items.push(div().child(format!("#{tg}")));
                 }
                 if !txt(t, "url").is_empty() {
-                    badges.push("🔗".into());
+                    meta_items.push(emoji_span("🔗", 12.));
                 }
                 if !txt(t, "fileUrl").is_empty() {
-                    badges.push("📁".into());
+                    meta_items.push(emoji_span("📁", 12.));
                 }
                 if !rows(t, "images").is_empty() {
-                    badges.push(format!("🖼{}", rows(t, "images").len()));
+                    meta_items.push(
+                        row()
+                            .gap(px(2.))
+                            .child(emoji_span("🖼️", 12.))
+                            .child(rows(t, "images").len().to_string()),
+                    );
                 }
                 if !rows(t, "subtasks").is_empty() {
                     let done_subs = rows(t, "subtasks")
                         .iter()
                         .filter(|s| s["done"] == true)
                         .count();
-                    badges.push(format!("☑{done_subs}/{}", rows(t, "subtasks").len()));
+                    meta_items
+                        .push(div().child(format!("{done_subs}/{}", rows(t, "subtasks").len())));
                 }
                 if !rows(t, "comments").is_empty() {
-                    badges.push(format!("💬{}", rows(t, "comments").len()));
+                    meta_items.push(
+                        row()
+                            .gap(px(2.))
+                            .child(emoji_span("💬", 12.))
+                            .child(rows(t, "comments").len().to_string()),
+                    );
                 }
 
                 let target = format!("edit:{id}");
@@ -2977,13 +3017,19 @@ impl Render for Hina {
                     .id(SharedString::from(target.clone()))
                     .cursor_pointer()
                     .child(title_line)
-                    .when(!badges.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(if late { pal.danger } else { pal.muted }))
-                                .child(badges.join("  ·  ")),
-                        )
+                    .when(!meta_items.is_empty(), |col| {
+                        let mut meta_row = row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(rgb(if late { pal.danger } else { pal.muted }));
+                        for (i, item) in meta_items.into_iter().enumerate() {
+                            if i > 0 {
+                                meta_row = meta_row.child("·");
+                            }
+                            meta_row = meta_row.child(item);
+                        }
+                        col.child(meta_row)
                     })
                     .on_click(cx.listener(move |h, _, w, cx| h.act(&target, w, cx)));
 

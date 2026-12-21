@@ -25,8 +25,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libasound2-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers xvfb xauth fonts-dejavu-core imagemagick librsvg2-bin openbox xdotool x11-utils x11-apps
       - run: cargo fmt --check
-      - run: cargo test --locked
-      - run: cargo build --locked
       - name: Fetch pinned Android fonts (Roboto + Noto Color Emoji)
         run: |
           mkdir -p fonts
@@ -40,6 +38,11 @@ jobs:
           61f89f8db49261c2f6106e8dccc35df7b2f7ed909020db40a3fc905e95f99334  fonts/Roboto-Bold.ttf
           15671215ab769fdc7162a045d56fd7d7e477c51b04e6b3c761d914d8fdd6cc44  fonts/NotoColorEmoji.ttf
           EOF
+      - name: Run unit tests (including CBDT emoji extraction)
+        env:
+          HINA_FONTS_DIR: ${{ github.workspace }}/fonts
+        run: cargo test --locked
+      - run: cargo build --locked
       - name: Launch native window
         env:
           HINA_FONTS_DIR: ${{ github.workspace }}/fonts

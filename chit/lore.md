@@ -6,7 +6,7 @@
 
 ## Compatibility Workarounds
 
-- Bundle pinned `Roboto` (`Regular`/`Medium`/`Bold`) and `NotoColorEmoji.ttf` into the AppImage (`usr/share/hina/fonts`) and keep `.font_family("Roboto")` so `cosmic-text` resolves emojis via fallback cleanly (with `assets/sun.png` for `☀️` so `DejaVu Sans` cannot steal U+2600).
+- Bundle pinned `Roboto` (`Regular`/`Medium`/`Bold`) and `NotoColorEmoji.ttf` into the AppImage (`usr/share/hina/fonts`) and decode UI emojis directly from the bundled `NotoColorEmoji.ttf` CBDT/CBLC table via `harfrust` + `ttf-parser` into cached `RenderImage`s (`src/fonts.rs`) so host `fontconfig`, `Noto Sans Symbols`, `DejaVu Sans`, or COLRv1 emoji fonts can never override or break emojis on any Linux distribution.
 
 ## Local Credentials
 
