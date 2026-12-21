@@ -71,7 +71,7 @@ impl Vault {
         bytes.extend(
             self.0
                 .encrypt(
-                    Nonce::from_slice(&nonce),
+                    &Nonce::from(nonce),
                     Payload {
                         msg: data,
                         aad: id.as_bytes(),
@@ -83,9 +83,10 @@ impl Vault {
     }
     pub fn decrypt(&self, id: &str, data: &[u8]) -> Option<Vec<u8>> {
         let (nonce, msg) = data.split_at_checked(12)?;
+        let nonce: [u8; 12] = nonce.try_into().ok()?;
         self.0
             .decrypt(
-                Nonce::from_slice(nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg,
                     aad: id.as_bytes(),

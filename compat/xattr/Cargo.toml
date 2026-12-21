@@ -1,7 +1,0 @@
-[package]
-name = "xattr"
-version = "0.2.4"
-edition = "2024"
-publish = false
-[dependencies]
-modern = { package = "xattr", version = "1" }

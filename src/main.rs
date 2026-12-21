@@ -3341,13 +3341,13 @@ impl Render for Hina {
 
 fn main() {
     let quick_add = std::env::args().any(|a| a == "--quick-add");
-    Application::new()
+    gpui_platform::application()
         .with_assets(icons::HinaAssets)
         .run(move |cx| {
             gpui_component::init(cx);
             fonts::load_bundled_fonts(cx);
             Theme::global_mut(cx).font_family = "Roboto".into();
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
@@ -3376,7 +3376,7 @@ fn main() {
                     cx.new(|cx| Root::new(view, win, cx))
                 },
             )
-            .unwrap();
+            .detach();
             cx.activate(true);
         });
 }
