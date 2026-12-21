@@ -1,0 +1,233 @@
+use chrono::{Days, Local, NaiveDate};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value as V, json};
+use std::io::Read;
+use std::time::Duration;
+use uuid::Uuid;
+pub fn uid() -> String {
+    Uuid::new_v4().to_string()
+}
+pub fn seed() -> String {
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut bytes)
+        .unwrap();
+    bytes
+        .iter()
+        .map(|n| b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(n % 32) as usize] as char)
+        .collect()
+}
+pub fn day(offset: u64) -> String {
+    (Local::now().date_naive() + Days::new(offset)).to_string()
+}
+pub fn txt<'a>(v: &'a V, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+pub fn rows<'a>(v: &'a V, k: &str) -> &'a [V] {
+    v[k].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+pub fn empty() -> V {
+    json!({"id":"local","projects":[{"id":"inbox","name":"inbox"},{"id":"date","name":"date"}],"tasks":[],"pending":[],"create":[]})
+}
+pub fn bound(s: &V, name: &str) -> String {
+    rows(s, "projects")
+        .iter()
+        .find(|p| p["name"] == name)
+        .map(|p| txt(p, "id").to_owned())
+        .unwrap_or_default()
+}
+pub fn route(s: &V, b: &mut V) {
+    if txt(b, "day").is_empty() && b["project"] == bound(s, "date") {
+        b["project"] = json!(bound(s, "inbox"))
+    }
+    if !txt(b, "day").is_empty() && b["project"] == bound(s, "inbox") {
+        b["project"] = json!(bound(s, "date"))
+    }
+}
+pub fn matches_view(s: &V, t: &V, view: &str, now: &str, next: &str) -> bool {
+    if t["deleted"] == true {
+        return view == "trash";
+    }
+    if t["done"] == true {
+        return view == "completed"
+            || (t["daily"] != true
+                && t["project"] == view
+                && rows(s, "projects")
+                    .iter()
+                    .any(|p| p["id"] == view && p["shared"] == true));
+    }
+    let due = txt(t, "day");
+    match view {
+        "inbox" => t["project"] == bound(s, "inbox"),
+        "today" => !due.is_empty() && due <= now,
+        "tomorrow" => due == next,
+        "next" => due >= next,
+        "recurring" => t["daily"] == true,
+        "completed" | "trash" => false,
+        _ => t["project"] == view,
+    }
+}
+pub fn count(t: &V, today: &str) -> String {
+    if t["daily"] == true && t["done"] != true {
+        if let (Ok(d), Ok(n)) = (
+            txt(t, "day").parse::<NaiveDate>(),
+            today.parse::<NaiveDate>(),
+        ) {
+            if d < n {
+                return format!("  ×{}", (n - d).num_days());
+            }
+        }
+    }
+    String::new()
+}
+pub fn apply(s: &mut V, mut b: V, project: bool) {
+    let k = if project { "projects" } else { "tasks" };
+    if !project {
+        route(s, &mut b)
+    }
+    let list = s[k].as_array_mut().unwrap();
+    let before = list
+        .iter()
+        .position(|t| t["id"] == b["id"])
+        .map(|i| list.remove(i));
+    list.insert(0, b.clone());
+    if s["id"] != "local" {
+        if project {
+            s["create"].as_array_mut().unwrap().push(b)
+        } else {
+            s["pending"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"base":before,"body":b,"mutation":uid()}))
+        }
+    }
+}
+pub struct Store(Connection);
+impl Store {
+    pub fn open() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::var("XDG_DATA_HOME")
+            .unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap()));
+        let path = std::path::Path::new(&root).join("hina");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = Connection::open(path.join("tasks.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,body TEXT NOT NULL)",
+        )
+        .unwrap();
+        Self(db)
+    }
+    pub fn load(&self, id: &str) -> V {
+        self.0
+            .query_row("SELECT body FROM profiles WHERE id=?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .unwrap()
+            .map(|x| serde_json::from_str(&x).expect("Invalid stored profile"))
+            .unwrap_or_else(|| {
+                if id == "local" {
+                    empty()
+                } else {
+                    json!({"id":id,"projects":[],"tasks":[],"pending":[],"create":[]})
+                }
+            })
+    }
+    pub fn save(&self, s: &V) -> bool {
+        self.0
+            .execute(
+                "INSERT OR REPLACE INTO profiles VALUES(?1,?2)",
+                params![txt(s, "id"), s.to_string()],
+            )
+            .is_ok()
+    }
+}
+#[derive(Clone)]
+pub struct Session {
+    pub host: String,
+    pub token: String,
+}
+impl Session {
+    pub fn call(&self, path: &str, data: &V) -> Result<V, String> {
+        let url = self.host.trim_end_matches('/');
+        if !url.starts_with("https://") || url.contains(['@', '?', '#']) {
+            return Err("HTTPS required".into());
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .into();
+        let mut req = agent.post(format!("{url}/api/v1/{path}"));
+        if !self.token.is_empty() {
+            req = req.header("authorization", format!("Bearer {}", self.token))
+        }
+        let mut reply = req.send_json(data).map_err(|e| match e {
+            ureq::Error::StatusCode(c) => format!("HTTP {c}"),
+            _ => "Offline".to_owned(),
+        })?;
+        if !reply.status().is_success() {
+            return Err("Connection refused".into());
+        }
+        reply
+            .body_mut()
+            .read_json()
+            .map_err(|_| "Invalid response".into())
+    }
+    pub fn sync(&self, s: &V) -> Result<V, String> {
+        for p in rows(s, "create") {
+            self.call("projects", p)?;
+        }
+        let changes: Vec<_> = rows(s, "pending").iter().take(100).collect();
+        self.call("sync", &json!({"changes":changes}))
+    }
+}
+pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
+    let pending = s["pending"].as_array_mut().unwrap();
+    pending.drain(..n);
+    let mut tasks = rows(reply, "tasks").to_vec();
+    for c in pending {
+        tasks.retain(|t| t["id"] != c["body"]["id"]);
+        tasks.insert(0, c["body"].clone())
+    }
+    let create = s["create"].as_array_mut().unwrap();
+    create.drain(..p);
+    let mut projects = rows(reply, "projects").to_vec();
+    projects.extend(create.iter().cloned());
+    s["projects"] = json!(projects);
+    s["tasks"] = json!(tasks);
+    s
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn moving() {
+        let mut s = empty();
+        let mut b = json!({"id":"1","title":"A","project":"inbox","day":"2026-12-22"});
+        apply(&mut s, b.clone(), false);
+        assert_eq!(s["tasks"][0]["project"], "date");
+        b["project"] = json!("date");
+        b["day"] = json!("");
+        apply(&mut s, b, false);
+        assert_eq!(s["tasks"][0]["project"], "inbox")
+    }
+    #[test]
+    fn overlap() {
+        let s = empty();
+        let t = json!({"day":"2026-12-22"});
+        for v in ["tomorrow", "next"] {
+            assert!(matches_view(&s, &t, v, "2026-12-21", "2026-12-22"))
+        }
+    }
+    #[test]
+    fn offline_overlay() {
+        let mut s = empty();
+        s["id"] = json!("u");
+        apply(&mut s, json!({"id":"a","title":"late"}), false);
+        let r = reconcile(s, &empty(), 0, 0);
+        assert_eq!(r["tasks"][0]["title"], "late")
+    }
+}

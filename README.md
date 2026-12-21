@@ -7,11 +7,11 @@
 ---
 
 > [!NOTE]
-> Hina is in design. This repository has no installable build yet.
+> Development build. The current implementation covers a subset of the design. Keep a backup of local data.
 
 ---
 
-Hina Desktop is the planned native Linux client for the Hina task planner. The design uses Rust and GPUI to keep editing responsive offline.
+Hina Desktop is a native Linux client for the Hina task planner. The design uses Rust and GPUI to keep editing responsive offline.
 
 [Architecture and acceptance criteria](docs/architecture.md)
 
