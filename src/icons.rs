@@ -13,6 +13,7 @@ const ICON_BACK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const ICON_CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.71c-.39-.39-1.02-.39-1.41 0L12 10.59 7.11 5.7c-.39-.39-1.02-.39-1.41 0-.39.39-.39 1.02 0 1.41L10.59 12 5.7 16.89c-.39.39-.39 1.02 0 1.41.39.39 1.02.39 1.41 0L12 13.41l4.89 4.89c.39.39 1.02.39 1.41 0 .39-.39.39-1.02 0-1.41L13.41 12l4.89-4.89c.38-.38.38-1.02 0-1.4z"/></svg>"#;
 const ICON_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M18 13h-5v5c0 .55-.45 1-1 1s-1-.45-1-1v-5H6c-.55 0-1-.45-1-1s.45-1 1-1h5V6c0-.55.45-1 1-1s1 .45 1 1v5h5c.55 0 1 .45 1 1s-.45 1-1 1z"/></svg>"#;
 const ICON_CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M9 16.17L5.53 12.7c-.39-.39-1.02-.39-1.41 0-.39.39-.39 1.02 0 1.41l4.18 4.18c.39.39 1.02.39 1.41 0L20.29 7.71c.39-.39.39-1.02 0-1.41-.39-.39-1.02-.39-1.41 0L9 16.17z"/></svg>"#;
+const ICON_SUN_PNG: &[u8] = include_bytes!("../assets/sun.png");
 
 impl AssetSource for HinaAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
@@ -26,6 +27,7 @@ impl AssetSource for HinaAssets {
             "icons/close.svg" => Some(ICON_CLOSE),
             "icons/plus.svg" => Some(ICON_PLUS),
             "icons/check.svg" => Some(ICON_CHECK),
+            "icons/sun.png" => Some(ICON_SUN_PNG),
             _ => None,
         };
         Ok(data.map(Cow::Borrowed))
@@ -42,6 +44,7 @@ impl AssetSource for HinaAssets {
             "icons/close.svg".into(),
             "icons/plus.svg".into(),
             "icons/check.svg".into(),
+            "icons/sun.png".into(),
         ])
     }
 }

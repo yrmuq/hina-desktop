@@ -69,12 +69,23 @@ const NAV: &[(&str, &str, u32)] = &[
 ];
 
 fn emoji_span(em: impl Into<SharedString>, size_px: f32) -> Div {
+    let text: SharedString = em.into();
+    if text.as_ref() == "☀️" || text.as_ref() == "☀" {
+        return div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(img("icons/sun.png").size(px(size_px)));
+    }
+    // Never set font_family("Noto Color Emoji") directly in GPUI 0.2.2:
+    // load_family() deletes any font missing ASCII 'm' from fontdb.
+    // Leaving Roboto lets cosmic-text fall back to the bundled NotoColorEmoji.ttf cleanly.
     div()
-        .font_family("Noto Color Emoji")
         .text_size(px(size_px))
         .line_height(px(size_px * 1.25))
         .flex_shrink_0()
-        .child(em.into())
+        .child(text)
 }
 
 const WEEKDAYS: &[&str] = &["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
