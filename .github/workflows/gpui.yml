@@ -27,7 +27,22 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo build --locked
+      - name: Fetch pinned Android fonts (Roboto + Noto Color Emoji)
+        run: |
+          mkdir -p fonts
+          curl -fsSL https://raw.githubusercontent.com/googlefonts/roboto-2/38062f4b4a0be4346d07a928408da21602545e9e/src/hinted/Roboto-Regular.ttf -o fonts/Roboto-Regular.ttf
+          curl -fsSL https://raw.githubusercontent.com/googlefonts/roboto-2/38062f4b4a0be4346d07a928408da21602545e9e/src/hinted/Roboto-Medium.ttf -o fonts/Roboto-Medium.ttf
+          curl -fsSL https://raw.githubusercontent.com/googlefonts/roboto-2/38062f4b4a0be4346d07a928408da21602545e9e/src/hinted/Roboto-Bold.ttf -o fonts/Roboto-Bold.ttf
+          curl -fsSL https://raw.githubusercontent.com/googlefonts/noto-emoji/v2026-09-24-unicode18_0/2D/fonts/NotoColorEmoji.ttf -o fonts/NotoColorEmoji.ttf
+          cat <<'EOF' | sha256sum -c -
+          56a45233d29f11b4dfb86d248e921939d115778f87325e7ae8cc108383d6664d  fonts/Roboto-Regular.ttf
+          2879a5ecb7fbfa13a7fc3e2cdd7fecbf73aa45e91b541dfdfa2c442eed0aac21  fonts/Roboto-Medium.ttf
+          61f89f8db49261c2f6106e8dccc35df7b2f7ed909020db40a3fc905e95f99334  fonts/Roboto-Bold.ttf
+          15671215ab769fdc7162a045d56fd7d7e477c51b04e6b3c761d914d8fdd6cc44  fonts/NotoColorEmoji.ttf
+          EOF
       - name: Launch native window
+        env:
+          HINA_FONTS_DIR: ${{ github.workspace }}/fonts
         run: xvfb-run -a bash tests/window.sh
       - name: Verify the development AppImage
         run: |
@@ -36,7 +51,7 @@ jobs:
           echo "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  tool" | sha256sum -c -
           echo "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  runtime" | sha256sum -c -
           chmod +x tool
-          bash packaging/appimage.sh target/debug/hina-desktop tool runtime Hina-x86_64.AppImage
+          bash packaging/appimage.sh target/debug/hina-desktop tool runtime Hina-x86_64.AppImage "$PWD/fonts"
           xvfb-run -a bash tests/window.sh ./Hina-x86_64.AppImage --appimage-extract-and-run
           sha256sum Hina-x86_64.AppImage > Hina-x86_64.AppImage.sha256
       - if: github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')

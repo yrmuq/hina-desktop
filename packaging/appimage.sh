@@ -4,16 +4,24 @@ binary=$(realpath "$1")
 tool=$(realpath "$2")
 runtime=$(realpath "$3")
 dest=$(realpath -m "$4")
+fonts_dir="${5:-}"
 root=$(realpath "$(dirname "$0")/..")
 cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 appdir="$work/Hina.AppDir"
-mkdir -p "$appdir/usr/bin" "$appdir/usr/share/hina/languages" "$appdir/usr/share/doc/hina"
+mkdir -p "$appdir/usr/bin" "$appdir/usr/share/hina/languages" "$appdir/usr/share/hina/fonts" "$appdir/usr/share/doc/hina"
 install -m755 "$binary" "$appdir/usr/bin/hina-desktop"
 install -m644 "$root/languages/English.ini" "$appdir/usr/share/hina/languages/English.ini"
 install -m644 "$root/languages/Russian.ini" "$appdir/usr/share/hina/languages/Russian.ini"
 install -m644 "$root/LICENSE" "$appdir/usr/share/doc/hina/LICENSE"
+if [[ -n "$fonts_dir" && -d "$fonts_dir" ]]; then
+    for f in Roboto-Regular.ttf Roboto-Medium.ttf Roboto-Bold.ttf NotoColorEmoji.ttf; do
+        if [[ -f "$fonts_dir/$f" ]]; then
+            install -m644 "$fonts_dir/$f" "$appdir/usr/share/hina/fonts/$f"
+        fi
+    done
+fi
 cp hina.desktop hina.svg "$appdir"
 rsvg-convert -w 256 -h 256 hina.svg -o "$appdir/hina.png"
 chmod -R a+rX "$appdir"

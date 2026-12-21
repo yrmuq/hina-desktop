@@ -1,5 +1,6 @@
 mod desktop_env;
 mod emoji;
+mod fonts;
 mod i18n;
 mod icons;
 mod ics;
@@ -42,6 +43,7 @@ struct DragGhost {
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+            .font_family("Roboto")
             .px_3()
             .py_2()
             .rounded_xl()
@@ -50,7 +52,7 @@ impl Render for DragGhost {
             .border_1()
             .border_color(rgb(self.border))
             .shadow_md()
-            .text_sm()
+            .text_size(px(15.))
             .font_weight(FontWeight::MEDIUM)
             .child(self.title.clone())
     }
@@ -63,8 +65,17 @@ const NAV: &[(&str, &str, u32)] = &[
     ("next", "📆", 5),
     ("recurring", "🔁", 6),
     ("completed", "✅", 7),
-    ("trash", "🗑", 8),
+    ("trash", "🗑️", 8),
 ];
+
+fn emoji_span(em: impl Into<SharedString>, size_px: f32) -> Div {
+    div()
+        .font_family("Noto Color Emoji")
+        .text_size(px(size_px))
+        .line_height(px(size_px * 1.25))
+        .flex_shrink_0()
+        .child(em.into())
+}
 
 const WEEKDAYS: &[&str] = &["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
 
@@ -197,6 +208,7 @@ impl Hina {
             Some(win),
             cx,
         );
+        Theme::global_mut(cx).font_family = "Roboto".into();
 
         let search_ph = catalog.get(lang_pref, 1).to_owned();
         let search_input = cx.new(|cx| InputState::new(win, cx).placeholder(search_ph));
@@ -264,20 +276,36 @@ impl Hina {
     }
 
     fn label(&self, k: &str) -> String {
+        let (icon, text) = self.nav_parts(k);
+        match icon {
+            Some(em) if !em.is_empty() => format!("{em} {text}"),
+            _ => text,
+        }
+    }
+
+    fn nav_parts(&self, k: &str) -> (Option<String>, String) {
         if k == "date" {
-            return self.t(9).into();
+            return (None, self.t(9).into());
         }
         if let Some(tag) = k.strip_prefix("tag:") {
-            return format!("#{tag}");
+            return (None, format!("#{tag}"));
         }
         if let Some((_, icon, id)) = NAV.iter().find(|x| x.0 == k) {
-            return format!("{icon} {}", self.t(*id));
+            return (Some((*icon).to_owned()), self.t(*id).to_owned());
         }
         rows(&self.state, "projects")
             .iter()
             .find(|p| p["id"] == k)
-            .map(|p| format!("{} {}", txt(p, "icon"), txt(p, "name")))
-            .unwrap_or_default()
+            .map(|p| {
+                let ic = txt(p, "icon");
+                let icon = if ic.is_empty() {
+                    None
+                } else {
+                    Some(ic.to_owned())
+                };
+                (icon, txt(p, "name").to_owned())
+            })
+            .unwrap_or_else(|| (None, String::new()))
     }
 
     fn fields(&mut self, values: &[(&str, &str, bool)], win: &mut Window, cx: &mut Context<Self>) {
@@ -898,6 +926,7 @@ impl Hina {
                     Some(win),
                     cx,
                 );
+                Theme::global_mut(cx).font_family = "Roboto".into();
             }
             "lang" => {
                 self.local_cfg.language = id.to_owned();
@@ -1607,6 +1636,34 @@ impl Hina {
             .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)))
     }
 
+    fn emoji_btn(
+        &self,
+        key: &str,
+        em: &str,
+        size_px: f32,
+        active: bool,
+        pal: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let k = key.to_string();
+        div()
+            .id(SharedString::from(k.clone()))
+            .flex_shrink_0()
+            .w(px(38.))
+            .h(px(38.))
+            .cursor_pointer()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(if active { pal.accent } else { pal.border }))
+            .bg(rgb(if active { pal.active_bg } else { pal.card_bg }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |x| x.bg(rgb(pal.card_hover)))
+            .child(emoji_span(em.to_owned(), size_px))
+            .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)))
+    }
+
     fn icon_btn(
         &self,
         key: &str,
@@ -1620,8 +1677,8 @@ impl Hina {
         div()
             .id(SharedString::from(k.clone()))
             .flex_shrink_0()
-            .w(px(34.))
-            .h(px(34.))
+            .w(px(36.))
+            .h(px(36.))
             .rounded_full()
             .cursor_pointer()
             .flex()
@@ -1649,12 +1706,12 @@ impl Hina {
             .flex()
             .flex_row()
             .items_center()
-            .rounded_lg()
+            .rounded(px(10.))
             .cursor_pointer()
             .pl(px(if indent { 26. } else { 10. }))
             .pr(px(10.))
-            .py(px(6.))
-            .text_sm()
+            .py(px(7.))
+            .text_size(px(14.))
             .when(selected, |d| {
                 d.bg(rgb(pal.active_bg))
                     .text_color(rgb(pal.accent))
@@ -1662,6 +1719,7 @@ impl Hina {
             })
             .when(!selected, |d| {
                 d.text_color(rgb(pal.ink))
+                    .font_weight(FontWeight::NORMAL)
                     .hover(move |x| x.bg(rgb(pal.card_hover)))
             })
             .child(content.flex_1().min_w_0())
@@ -1670,7 +1728,8 @@ impl Hina {
             el = el.child(
                 div()
                     .ml_2()
-                    .text_xs()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(if selected { pal.accent } else { pal.muted }))
                     .child(cnt.to_string()),
             );
@@ -1695,10 +1754,10 @@ impl Hina {
             .pl(px(10.))
             .pr(px(2.))
             .py(px(6.))
-            .gap_1()
+            .gap(px(2.))
             .child(
                 div()
-                    .text_xl()
+                    .text_size(px(22.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(pal.accent))
                     .child("Hina"),
@@ -1706,7 +1765,7 @@ impl Hina {
             .child(self.icon_btn(
                 "sync",
                 "icons/refresh.svg",
-                18.,
+                20.,
                 if online { pal.muted } else { pal.border },
                 pal,
                 cx,
@@ -1715,7 +1774,7 @@ impl Hina {
         if online && pending_count > 0 {
             header = header.child(
                 div()
-                    .text_xs()
+                    .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(pal.accent))
                     .child(pending_count.to_string()),
@@ -1725,7 +1784,7 @@ impl Hina {
         header = header.child(div().flex_1()).child(self.icon_btn(
             "settings",
             "icons/settings.svg",
-            19.,
+            21.,
             if self.screen == "settings" {
                 pal.accent
             } else {
@@ -1745,15 +1804,20 @@ impl Hina {
             let cnt = self.nav_count(k, now, next);
             let is_sel = self.screen == "list" && self.view == *k;
             let badge = if *k == "completed" { None } else { Some(cnt) };
-            menu = menu.child(self.drawer_row(
-                &format!("nav:{k}"),
-                is_sel,
-                badge,
-                false,
-                pal,
-                cx,
-                div().child(format!("{icon} {}", self.t(*label_id))),
-            ));
+            menu = menu.child(
+                self.drawer_row(
+                    &format!("nav:{k}"),
+                    is_sel,
+                    badge,
+                    false,
+                    pal,
+                    cx,
+                    row()
+                        .gap(px(8.))
+                        .child(emoji_span(*icon, 15.))
+                        .child(self.t(*label_id).to_owned()),
+                ),
+            );
         }
 
         // Projects section (matches Android compact drawer 1-to-1)
@@ -1763,7 +1827,7 @@ impl Hina {
                 div()
                     .px(px(10.))
                     .py(px(2.))
-                    .text_xs()
+                    .text_size(px(11.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(pal.muted))
                     .child(self.t(10).to_owned()),
@@ -1790,14 +1854,14 @@ impl Hina {
             let cnt = self.nav_count(pid, now, next);
             let is_sel = self.screen == "list" && self.view == pid;
 
-            let mut label_row = row().gap_1p5();
+            let mut label_row = row().gap(px(6.));
             if !children.is_empty() {
                 let ck = format!("toggle_collapse:{pid}");
                 label_row = label_row.child(
                     div()
                         .id(SharedString::from(ck.clone()))
                         .cursor_pointer()
-                        .text_xs()
+                        .text_size(px(13.))
                         .text_color(rgb(pal.muted))
                         .child(if collapsed { "▸" } else { "▾" })
                         .on_click(cx.listener(move |h, _, w, cx| h.act(&ck, w, cx))),
@@ -1806,7 +1870,11 @@ impl Hina {
             if let Some(c) = theme::parse_hex_color(txt(p, "color")) {
                 label_row = label_row.child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(c)));
             }
-            label_row = label_row.child(format!("{} {}", txt(p, "icon"), txt(p, "name")));
+            let picon = txt(p, "icon");
+            if !picon.is_empty() {
+                label_row = label_row.child(emoji_span(picon.to_owned(), 15.));
+            }
+            label_row = label_row.child(txt(p, "name").to_owned());
 
             menu = menu.child(self.drawer_row(
                 &format!("nav:{pid}"),
@@ -1823,11 +1891,15 @@ impl Hina {
                     let cid = txt(ch, "id");
                     let ccnt = self.nav_count(cid, now, next);
                     let ch_sel = self.screen == "list" && self.view == cid;
-                    let mut ch_row = row().gap_1p5();
+                    let mut ch_row = row().gap(px(6.));
                     if let Some(c) = theme::parse_hex_color(txt(ch, "color")) {
                         ch_row = ch_row.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(c)));
                     }
-                    ch_row = ch_row.child(format!("{} {}", txt(ch, "icon"), txt(ch, "name")));
+                    let cicon = txt(ch, "icon");
+                    if !cicon.is_empty() {
+                        ch_row = ch_row.child(emoji_span(cicon.to_owned(), 15.));
+                    }
+                    ch_row = ch_row.child(txt(ch, "name").to_owned());
                     menu = menu.child(self.drawer_row(
                         &format!("nav:{cid}"),
                         ch_sel,
@@ -1872,7 +1944,7 @@ impl Hina {
                     div()
                         .px(px(10.))
                         .py(px(2.))
-                        .text_xs()
+                        .text_size(px(11.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(pal.muted))
                         .child(self.t(11).to_owned()),
@@ -2592,14 +2664,14 @@ impl Render for Hina {
             .unwrap_or("manual")
             .to_owned();
 
-        let screen_title = match self.screen.as_str() {
-            "settings" => self.t(13).to_owned(),
-            "project" => self.t(12).trim_start_matches("+ ").to_owned(),
-            "subproject" => self.t(19).trim_start_matches("+ ").to_owned(),
-            "edit_project" => self.t(21).to_owned(),
-            "share" => self.t(20).to_owned(),
-            "preview" => "ICS".into(),
-            _ => self.label(&self.view),
+        let (title_icon, screen_title) = match self.screen.as_str() {
+            "settings" => (None, self.t(13).to_owned()),
+            "project" => (None, self.t(12).trim_start_matches("+ ").to_owned()),
+            "subproject" => (None, self.t(19).trim_start_matches("+ ").to_owned()),
+            "edit_project" => (None, self.t(21).to_owned()),
+            "share" => (None, self.t(20).to_owned()),
+            "preview" => (None, "ICS".into()),
+            _ => self.nav_parts(&self.view),
         };
 
         // Top bar (1-to-1 with Android: section title + search magnifier left of sort icon + optional project ⋮)
@@ -2613,32 +2685,35 @@ impl Render for Hina {
                 .border_1()
                 .border_color(rgb(pal.border))
                 .gap_2()
-                .child(icons::icon("icons/search.svg", 18., pal.muted));
+                .child(icons::icon("icons/search.svg", 22., pal.muted));
             if let Some(si) = &self.search_input {
                 bar = bar.child(div().flex_1().child(Input::new(si)));
             }
-            bar.child(self.icon_btn("close_search", "icons/close.svg", 18., pal.muted, pal, cx))
+            bar.child(self.icon_btn("close_search", "icons/close.svg", 22., pal.muted, pal, cx))
         } else {
             let mut bar = row().w_full().py_1().gap_2();
             if self.screen != "list" {
-                bar = bar.child(self.icon_btn("back", "icons/back.svg", 19., pal.ink, pal, cx));
+                bar = bar.child(self.icon_btn("back", "icons/back.svg", 22., pal.ink, pal, cx));
             }
-            bar = bar.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(pal.ink))
-                    .child(screen_title),
-            );
+            let mut heading = row()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .text_size(px(20.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(pal.ink));
+            if let Some(ic) = title_icon {
+                heading = heading.child(emoji_span(ic, 20.));
+            }
+            heading = heading.child(screen_title);
+            bar = bar.child(heading);
             if self.screen == "list" {
                 bar = bar
-                    .child(self.icon_btn("open_search", "icons/search.svg", 19., pal.ink, pal, cx))
+                    .child(self.icon_btn("open_search", "icons/search.svg", 22., pal.ink, pal, cx))
                     .child(self.icon_btn(
                         "toggle_sort_menu",
                         "icons/sort.svg",
-                        19.,
+                        22.,
                         if self.sort_menu_open {
                             pal.accent
                         } else {
@@ -2651,7 +2726,7 @@ impl Render for Hina {
                     bar = bar.child(self.icon_btn(
                         "toggle_project_menu",
                         "icons/more.svg",
-                        19.,
+                        22.,
                         if self.project_menu_open {
                             pal.accent
                         } else {
@@ -2844,9 +2919,9 @@ impl Render for Hina {
                 let check_key = format!("check:{id}");
                 let check_btn = div()
                     .id(SharedString::from(check_key.clone()))
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded(px(6.))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(4.))
                     .border_2()
                     .border_color(rgb(if done { strike } else { prio_col }))
                     .when(done, |d| d.bg(rgb(strike)))
@@ -2855,7 +2930,7 @@ impl Render for Hina {
                     .justify_center()
                     .cursor_pointer()
                     .when(done, |d| {
-                        d.child(icons::icon("icons/check.svg", 13., 0xffffff))
+                        d.child(icons::icon("icons/check.svg", 14., 0xffffff))
                     })
                     .on_click(cx.listener(move |h, _, w, cx| h.act(&check_key, w, cx)));
 
@@ -2866,6 +2941,7 @@ impl Render for Hina {
                 }
                 title_line = title_line.child(
                     div()
+                        .text_size(px(15.5))
                         .font_weight(FontWeight::MEDIUM)
                         .when(done, |x| x.line_through().text_color(rgb(strike)))
                         .child(title_str.clone()),
@@ -2878,7 +2954,7 @@ impl Render for Hina {
                             .rounded_full()
                             .bg(rgb(strike))
                             .text_color(rgb(0xffffff))
-                            .text_xs()
+                            .text_size(px(10.))
                             .child(initials(by)),
                     );
                 }
@@ -2893,7 +2969,7 @@ impl Render for Hina {
                     .when(!badges.is_empty(), |col| {
                         col.child(
                             div()
-                                .text_xs()
+                                .text_size(px(12.))
                                 .text_color(rgb(if late { pal.danger } else { pal.muted }))
                                 .child(badges.join("  ·  ")),
                         )
@@ -2957,7 +3033,7 @@ impl Render for Hina {
             }
             center = center.child(list);
 
-            // Floating circular '+' FAB at bottom-right (1-to-1 with Android)
+            // Floating circular '+' FAB at bottom-right (1-to-1 with Android 56dp FAB)
             if !bound(&self.state, "inbox").is_empty() {
                 center = center.child(
                     div()
@@ -2965,8 +3041,8 @@ impl Render for Hina {
                         .absolute()
                         .bottom_5()
                         .right_5()
-                        .w(px(52.))
-                        .h(px(52.))
+                        .w(px(56.))
+                        .h(px(56.))
                         .rounded_full()
                         .bg(rgb(pal.accent))
                         .shadow_lg()
@@ -2974,7 +3050,7 @@ impl Render for Hina {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icons::icon("icons/plus.svg", 24., 0xffffff))
+                        .child(icons::icon("icons/plus.svg", 28., 0xffffff))
                         .on_click(cx.listener(|h, _, w, cx| h.act("new_task", w, cx))),
                 );
             }
@@ -3128,23 +3204,22 @@ impl Render for Hina {
                     let cur_icon = txt(&self.draft, "icon");
                     form = form.child(
                         row()
-                            .child(
-                                div().text_2xl().child(
-                                    if cur_icon.is_empty() {
-                                        "📂"
-                                    } else {
-                                        cur_icon
-                                    }
-                                    .to_owned(),
-                                ),
-                            )
+                            .child(emoji_span(
+                                if cur_icon.is_empty() {
+                                    "📂".to_owned()
+                                } else {
+                                    cur_icon.to_owned()
+                                },
+                                28.,
+                            ))
                             .child(self.btn("emoji_search", self.t(1).to_owned(), false, pal, cx)),
                     );
                     let mut group_row = row().flex_wrap().gap_1();
                     for (idx, (_, icon, _)) in emoji::GROUPS.iter().enumerate() {
-                        group_row = group_row.child(self.btn(
+                        group_row = group_row.child(self.emoji_btn(
                             &format!("emoji_group:{idx}"),
-                            *icon,
+                            icon,
+                            18.,
                             self.emoji_query.is_empty() && self.emoji_group == idx,
                             pal,
                             cx,
@@ -3152,9 +3227,10 @@ impl Render for Hina {
                     }
                     let mut emoji_grid = row().flex_wrap().gap_1();
                     for em in emoji::list_emojis(self.emoji_group, &self.emoji_query, 64) {
-                        emoji_grid = emoji_grid.child(self.btn(
+                        emoji_grid = emoji_grid.child(self.emoji_btn(
                             &format!("pick_emoji:{em}"),
                             em,
+                            20.,
                             cur_icon == em,
                             pal,
                             cx,
@@ -3215,6 +3291,7 @@ impl Render for Hina {
 
         let mut layout = div()
             .id("root-layout")
+            .font_family("Roboto")
             .flex()
             .flex_row()
             .size_full()
@@ -3257,6 +3334,8 @@ fn main() {
         .with_assets(icons::HinaAssets)
         .run(move |cx| {
             gpui_component::init(cx);
+            fonts::load_bundled_fonts(cx);
+            Theme::global_mut(cx).font_family = "Roboto".into();
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();

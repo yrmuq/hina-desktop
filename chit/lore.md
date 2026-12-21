@@ -7,6 +7,7 @@
 ## Compatibility Workarounds
 
 - The `zed-async-tar` dependency uses legacy `xattr` and fails on Linux with `libc 0.2.192`. Remove the `compat/xattr` re-export after GPUI updates its archive dependency.
+- GPUI 0.2.2 on Linux only treats fonts whose PostScript name is `NotoColorEmoji` (CBDT bitmap TTF) as color emoji fonts. Bundle pinned `Roboto` (`Regular`/`Medium`/`Bold`) and `NotoColorEmoji.ttf` into the AppImage (`usr/share/hina/fonts`) and render emoji spans with `font_family("Noto Color Emoji")` so emojis and typography match Android across all Linux distributions.
 
 ## Local Credentials
 
