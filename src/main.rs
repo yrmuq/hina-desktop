@@ -76,6 +76,14 @@ impl Hina {
             }
         })
         .detach();
+        // The compositor may expose a new X11 surface after the initial render.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
         let state = store.selected();
         if let Some(host) = state["host"].as_str().map(str::to_owned) {
             let id = txt(&state, "id").to_owned();
