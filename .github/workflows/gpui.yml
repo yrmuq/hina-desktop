@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libasound2-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers xvfb xauth fonts-dejavu-core imagemagick librsvg2-bin
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libasound2-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers xvfb xauth fonts-dejavu-core imagemagick librsvg2-bin openbox xdotool x11-utils x11-apps
       - run: cargo test --locked
       - run: cargo build --locked
       - name: Launch native window
@@ -35,7 +35,7 @@ jobs:
           chmod +x tool
           packaging/appimage.sh target/debug/hina-desktop tool runtime Hina-x86_64.AppImage
           xvfb-run -a bash tests/window.sh ./Hina-x86_64.AppImage --appimage-extract-and-run
-      - if: github.event_name == 'push'
+      - if: always() && github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Hina-linux-check
