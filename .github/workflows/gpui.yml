@@ -82,21 +82,30 @@ jobs:
           actual_sha=$(sha256sum dist/Hina-x86_64.AppImage | cut -d' ' -f1)
           test "$expected_sha" = "$actual_sha"
 
-          # Find or create the untagged development draft release.
-          draft_id=$(gh api "repos/$REPO/releases?per_page=30" \
-            --jq '.[] | select(.draft == true and (.tag_name == "" or .tag_name == null)) | .id' | head -n1 || true)
+          # Find or create the untagged development draft release (draft: true never creates a git tag).
+          existing_public=$(gh api "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == "dev" and .draft == false) | .id' | head -n1 || true)
+          test -z "$existing_public"
+          draft_id=$(gh api "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft == true and .tag_name == "dev") | .id' | head -n1 || true)
           body=$(printf 'Development build from `dev` commit `%s`.\n\n- Asset: `Hina-x86_64.AppImage`\n- SHA-256: `%s`\n' "$SOURCE_SHA" "$actual_sha")
           if [ -z "$draft_id" ]; then
             draft_id=$(gh api -X POST "repos/$REPO/releases" \
-              -f name="Development build" \
+              -f tag_name="dev" \
+              -f target_commitish="$SOURCE_SHA" \
+              -f name="hina-desktop dev" \
               -f body="$body" \
               -F draft=true \
+              -F prerelease=false \
               --jq '.id')
           else
             gh api -X PATCH "repos/$REPO/releases/$draft_id" \
-              -f name="Development build" \
+              -f tag_name="dev" \
+              -f target_commitish="$SOURCE_SHA" \
+              -f name="hina-desktop dev" \
               -f body="$body" \
-              -F draft=true >/dev/null
+              -F draft=true \
+              -F prerelease=false >/dev/null
             # Remove stale assets before uploading fresh build.
             for aid in $(gh api "repos/$REPO/releases/$draft_id/assets" --jq '.[].id'); do
               gh api -X DELETE "repos/$REPO/releases/assets/$aid" >/dev/null
@@ -112,4 +121,6 @@ jobs:
           if [ -n "$uploaded_digest" ]; then
             test "$uploaded_digest" = "sha256:$actual_sha"
           fi
+          is_draft=$(gh api "repos/$REPO/releases/$draft_id" --jq '.draft')
+          test "$is_draft" = "true"
           gh api "repos/$REPO/releases/$draft_id" --jq '"Draft URL: \(.html_url)"'
