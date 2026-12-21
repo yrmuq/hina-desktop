@@ -1,3 +1,5 @@
 - src/main.rs builds the GPUI window and input forms. Network requests run on the background executor.
 - src/store.rs owns SQLite profile snapshots, pending edits, date filters and the HTTPS adapter.
 - src/ics.rs parses bounded VTODO input for preview and adds nonduplicate entries to a profile.
+- src/vault.rs encrypts and migrates profile bodies. src/notifications.rs dispatches desktop reminders and completion events while the window is open.
+- src/repeats.rs calculates missed occurrences and advances date-only series.

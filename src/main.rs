@@ -1,4 +1,7 @@
 mod ics;
+mod notifications;
+mod repeats;
+mod vault;
 use gpui::prelude::FluentBuilder;
 mod store;
 use gpui::*;
@@ -58,6 +61,9 @@ impl Hina {
                     .await;
                 if this
                     .update(cx, |h, cx| {
+                        if notifications::reminders(&mut h.state) {
+                            h.store.save(&h.state);
+                        }
                         if h.screen == "list" {
                             h.sync(cx)
                         }
@@ -152,7 +158,7 @@ impl Hina {
         if self.busy {
             return;
         }
-        let Some(session) = self.session.clone() else {
+        let Some(mut session) = self.session.clone() else {
             return;
         };
         self.busy = true;
@@ -160,16 +166,36 @@ impl Hina {
         let n = batch(&state).len();
         let p = rows(&state, "create").len();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let profile = txt(&state, "id").to_owned();
+            let (result, session) = cx
                 .background_executor()
-                .spawn(async move { session.sync(&state) })
+                .spawn(async move {
+                    let result = session
+                        .renew(txt(&state, "id"))
+                        .and_then(|_| session.sync(&state));
+                    (result, session)
+                })
                 .await;
             let _ = this.update(cx, |h, cx| {
                 h.busy = false;
+                if h.state["id"] != profile {
+                    return;
+                }
+                h.session = Some(session);
                 match result {
                     Ok(reply) => {
                         h.message.clear();
-                        h.save(reconcile(h.state.clone(), &reply, n, p));
+                        let mut updated = reconcile(h.state.clone(), &reply, n, p);
+                        notifications::events(&mut updated, &reply, h.ru);
+                        h.save(updated);
+                    }
+                    Err(e) if e == "HTTP 401" => {
+                        h.message = h
+                            .tr(
+                                "Session expired. Sign in again.",
+                                "Сессия истекла. Войди снова.",
+                            )
+                            .into()
                     }
                     Err(e) => h.message = e,
                 }
@@ -185,9 +211,10 @@ impl Hina {
         let session = Session {
             host: self.field(0, cx),
             token: String::new(),
+            refresh: String::new(),
+            renew_at: 0,
         };
-        let mut data =
-            json!({"login":self.field(1,cx),"password":self.field(2,cx),"code":self.field(3,cx)});
+        let mut data = json!({"device":"Linux","login":self.field(1,cx),"password":self.field(2,cx),"code":self.field(3,cx)});
         if !self.field(4, cx).is_empty() {
             data["invite"] = json!(self.field(4, cx));
             data["secret"] = json!(self.seed)
@@ -202,9 +229,8 @@ impl Hina {
                 h.busy = false;
                 match result {
                     Ok(r) => {
-                        session.token = txt(&r, "token").into();
                         let id = txt(&r, "id").to_owned();
-                        if id.parse::<uuid::Uuid>().is_err() || session.token.len() != 64 {
+                        if id.parse::<uuid::Uuid>().is_err() || session.credentials(&r).is_err() {
                             h.message = "Invalid response".into();
                             cx.notify();
                             return;
@@ -273,6 +299,12 @@ impl Hina {
                     txt(&b, "fileUrl"),
                     false,
                 ),
+                (
+                    self.tr("Reminder in minutes before", "Напомнить за минут"),
+                    txt(&b, "offset"),
+                    false,
+                ),
+                (self.tr("New subtask", "Новая подзадача"), "", false),
             ],
             win,
             cx,
@@ -392,16 +424,23 @@ impl Hina {
                 )
             }
             "invite" if !self.busy => {
-                if let Some(session) = self.session.clone() {
-                    let request = json!({"project":self.view,"share":self.field(0,cx)});
+                if let Some(mut session) = self.session.clone() {
+                    let request = json!({"project":self.view,"share":self.field(0,cx),"account":self.state["id"]});
                     self.busy = true;
                     cx.spawn(async move |this, cx| {
-                        let r = cx
+                        let profile = txt(&request, "account").to_owned();
+                        let (r, session) = cx
                             .background_executor()
-                            .spawn(async move { session.call("projects", &request) })
+                            .spawn(async move {
+                                let result = session
+                                    .renew(&profile)
+                                    .and_then(|_| session.call("projects", &request));
+                                (result, session)
+                            })
                             .await;
                         let _ = this.update(cx, |h, cx| {
                             h.busy = false;
+                            h.session = Some(session);
                             if let Err(e) = r {
                                 h.message = e
                             } else {
@@ -477,7 +516,19 @@ impl Hina {
             }
             "pick" => self.draft["project"] = json!(id),
             "priority" => self.draft["priority"] = json!(id.parse::<u8>().unwrap_or(4)),
-            "daily" => self.draft["daily"] = json!(self.draft["daily"] != true),
+            "repeat" => {
+                self.draft["daily"] = json!(!id.is_empty());
+                self.draft["repeat"] = json!(id);
+            }
+            "child" | "dropchild" => {
+                if let Some(items) = self.draft["subtasks"].as_array_mut() {
+                    if op == "dropchild" {
+                        items.retain(|i| i["id"] != id)
+                    } else if let Some(item) = items.iter_mut().find(|i| i["id"] == id) {
+                        item["done"] = json!(item["done"] != true)
+                    }
+                }
+            }
             "save" => {
                 let mut b = self.draft.clone();
                 for (i, k) in [
@@ -488,14 +539,30 @@ impl Hina {
                     "tags",
                     "url",
                     "fileUrl",
+                    "offset",
                 ]
                 .iter()
                 .enumerate()
                 {
                     b[*k] = json!(self.field(i, cx).trim())
                 }
+                let child = self.field(8, cx);
+                if !child.trim().is_empty() {
+                    let mut children = rows(&b, "subtasks").to_vec();
+                    if children.len() >= 100 || child.len() > 1024 {
+                        self.message = self.tr("Subtask limit", "Превышен лимит подзадач").into();
+                        return;
+                    }
+                    children.push(json!({"id":uid(),"title":child.trim(),"done":false}));
+                    b["subtasks"] = json!(children);
+                }
+                if b["day"] != self.draft["day"] {
+                    b["anchorDay"] = V::Null
+                }
                 let d = txt(&b, "day");
                 if txt(&b, "title").is_empty()
+                    || (!txt(&b, "offset").is_empty()
+                        && !matches!(txt(&b, "offset").parse::<u32>(), Ok(0..=5256000)))
                     || ((!d.is_empty() || b["daily"] == true)
                         && d.parse::<chrono::NaiveDate>().is_err())
                     || (!txt(&b, "time").is_empty()
@@ -838,12 +905,43 @@ impl Render for Hina {
                             cx,
                         ))
                     }
-                    form = form.child(choices).child(options.child(self.button(
-                        "daily",
-                        self.tr("Daily", "Ежедневно"),
-                        self.draft["daily"] == true,
-                        cx,
-                    )));
+                    let mut periods = row().flex_wrap();
+                    let active = if self.draft["daily"] == true {
+                        self.draft["repeat"]
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or("daily")
+                    } else {
+                        ""
+                    };
+                    for (period, en, ru) in [
+                        ("", "Once", "Один раз"),
+                        ("daily", "Daily", "Ежедневно"),
+                        ("weekly", "Weekly", "Еженедельно"),
+                        ("monthly", "Monthly", "Ежемесячно"),
+                        ("yearly", "Yearly", "Ежегодно"),
+                    ] {
+                        periods = periods.child(self.button(
+                            &format!("repeat:{period}"),
+                            self.tr(en, ru),
+                            active == period,
+                            cx,
+                        ));
+                    }
+                    form = form.child(choices).child(options).child(periods);
+                    for item in rows(&self.draft, "subtasks") {
+                        let id = txt(item, "id");
+                        form = form.child(
+                            row()
+                                .child(self.button(
+                                    &format!("child:{id}"),
+                                    txt(item, "title").to_owned(),
+                                    item["done"] == true,
+                                    cx,
+                                ))
+                                .child(self.button(&format!("dropchild:{id}"), "×", false, cx)),
+                        );
+                    }
                     "save"
                 }
                 "share" => "invite",

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export XDG_DATA_HOME="$(mktemp -d)"
+export XDG_CONFIG_HOME="$XDG_DATA_HOME/config"
 unset WAYLAND_DISPLAY
 openbox >"$XDG_DATA_HOME/wm.log" 2>&1 &
 wm=$!

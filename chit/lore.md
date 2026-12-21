@@ -6,3 +6,7 @@
 ## Compatibility Workarounds
 
 - The zed-async-tar dependency uses legacy xattr and fails on Linux with libc 0.2.192. Remove the compatibility re-export after GPUI updates its archive dependency.
+
+## Local credentials
+
+- Keep rotating credentials in Secret Service. Use an independent per-installation key for local profile payloads so that local-only use works without a keyring. Keep account identity as authenticated data.

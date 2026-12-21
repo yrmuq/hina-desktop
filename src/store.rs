@@ -1,4 +1,5 @@
-use chrono::{Days, Local, NaiveDate};
+use crate::{repeats, vault::Vault};
+use chrono::{Datelike, Days, Local, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value as V, json};
 use std::io::Read;
@@ -75,7 +76,7 @@ pub fn count(t: &V, today: &str) -> String {
             today.parse::<NaiveDate>(),
         ) {
             if d < n {
-                return format!("  ×{}", (n - d).num_days());
+                return format!("  ×{}", repeats::missed(t, n).unwrap_or(1));
             }
         }
     }
@@ -101,7 +102,17 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
         if let Ok(date) = txt(&b, "day").parse::<NaiveDate>() {
             let mut next = b.clone();
             next["id"] = json!(uid());
-            next["day"] = json!((date.max(Local::now().date_naive()) + Days::new(1)).to_string());
+            next["anchorDay"] = json!(b["anchorDay"].as_u64().unwrap_or(date.day() as u64));
+            next["day"] = json!(
+                repeats::next(&b, Local::now().date_naive())
+                    .unwrap_or(date)
+                    .to_string()
+            );
+            if let Some(items) = next["subtasks"].as_array_mut() {
+                for item in items {
+                    item["done"] = json!(false)
+                }
+            }
             next["done"] = json!(false);
             list.push(next);
         }
@@ -118,7 +129,7 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
         }
     }
 }
-pub struct Store(Connection);
+pub struct Store(Connection, Vault);
 impl Store {
     pub fn open() -> Self {
         use std::os::unix::fs::PermissionsExt;
@@ -132,16 +143,24 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,body TEXT NOT NULL)",
         )
         .unwrap();
-        Self(db)
+        let config = std::env::var("XDG_CONFIG_HOME")
+            .unwrap_or_else(|_| format!("{}/.config", std::env::var("HOME").unwrap()));
+        let vault = Vault::open(&std::path::Path::new(&config).join("hina"), &db);
+        Self(db, vault)
     }
     pub fn load(&self, id: &str) -> V {
         self.0
             .query_row("SELECT body FROM profiles WHERE id=?1", [id], |r| {
-                r.get::<_, String>(0)
+                r.get::<_, Vec<u8>>(0)
             })
             .optional()
             .unwrap()
-            .map(|x| serde_json::from_str(&x).expect("Invalid stored profile"))
+            .map(|x| {
+                serde_json::from_slice(
+                    &self.1.decrypt(id, &x).expect("Cannot decrypt Hina profile"),
+                )
+                .expect("Invalid stored profile")
+            })
             .unwrap_or_else(|| {
                 if id == "local" {
                     empty()
@@ -154,7 +173,10 @@ impl Store {
         self.0
             .execute(
                 "INSERT OR REPLACE INTO profiles VALUES(?1,?2)",
-                params![txt(s, "id"), s.to_string()],
+                params![
+                    txt(s, "id"),
+                    self.1.encrypt(txt(s, "id"), s.to_string().as_bytes())
+                ],
             )
             .is_ok()
     }
@@ -163,8 +185,31 @@ impl Store {
 pub struct Session {
     pub host: String,
     pub token: String,
+    pub refresh: String,
+    pub renew_at: i64,
 }
 impl Session {
+    pub fn credentials(&mut self, data: &V) -> Result<(), String> {
+        if txt(data, "token").len() != 64 || txt(data, "refresh").len() != 64 {
+            return Err("Invalid session".into());
+        }
+        self.token = txt(data, "token").to_owned();
+        self.refresh = txt(data, "refresh").to_owned();
+        self.renew_at = chrono::Utc::now().timestamp() + 720;
+        Ok(())
+    }
+    pub fn renew(&mut self, id: &str) -> Result<(), String> {
+        if (1..=720).contains(&(self.renew_at - chrono::Utc::now().timestamp())) {
+            return Ok(());
+        }
+        let data = self.call("refresh", &json!({"refresh":self.refresh}))?;
+        if id.split_once('|').map(|x| x.1) != data["id"].as_str() {
+            return Err("Wrong account".into());
+        }
+        self.credentials(&data)?;
+        let _ = self.remember(id);
+        Ok(())
+    }
     pub fn call(&self, path: &str, data: &V) -> Result<V, String> {
         let url = self.host.trim_end_matches('/');
         if !url.starts_with("https://") || url.contains(['@', '?', '#']) {
@@ -176,7 +221,7 @@ impl Session {
             .build()
             .into();
         let mut req = agent.post(format!("{url}/api/v1/{path}"));
-        if !self.token.is_empty() {
+        if path != "refresh" && !self.token.is_empty() {
             req = req.header("authorization", format!("Bearer {}", self.token))
         }
         let mut reply = req.send_json(data).map_err(|e| match e {
@@ -375,11 +420,11 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(self.token.as_bytes())?;
+        child.stdin.take().unwrap().write_all(
+            json!({"token":self.token,"refresh":self.refresh,"renew":self.renew_at})
+                .to_string()
+                .as_bytes(),
+        )?;
         if !child.wait()?.success() {
             return Err(std::io::Error::other("Keyring unavailable"));
         }
@@ -399,8 +444,17 @@ impl Session {
             .output()
             .ok()?;
         let token = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-        if out.status.success() && token.len() == 64 {
-            Some(Self { host, token })
+        let data: V = serde_json::from_str(&token).ok()?;
+        if out.status.success()
+            && txt(&data, "token").len() == 64
+            && txt(&data, "refresh").len() == 64
+        {
+            Some(Self {
+                host,
+                token: txt(&data, "token").into(),
+                refresh: txt(&data, "refresh").into(),
+                renew_at: data["renew"].as_i64()?,
+            })
         } else {
             None
         }
