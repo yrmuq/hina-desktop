@@ -10,7 +10,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/Hina.AppDir/usr/bin"
 install -m755 "$binary" "$work/Hina.AppDir/usr/bin/hina-desktop"
 cp hina.desktop hina.svg "$work/Hina.AppDir"
-convert -background none hina.svg -resize 256x256 "$work/Hina.AppDir/hina.png"
+rsvg-convert -w 256 -h 256 hina.svg -o "$work/Hina.AppDir/hina.png"
 chmod -R a+rX "$work/Hina.AppDir"
 ln -s usr/bin/hina-desktop "$work/Hina.AppDir/AppRun"
 cd "$work"
