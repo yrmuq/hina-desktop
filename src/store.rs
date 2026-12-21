@@ -195,9 +195,20 @@ impl Session {
         for p in rows(s, "create") {
             self.call("projects", p)?;
         }
-        let changes: Vec<_> = rows(s, "pending").iter().take(100).collect();
+        let changes = batch(s);
         self.call("sync", &json!({"changes":changes}))
     }
+}
+pub fn batch(s: &V) -> Vec<&V> {
+    let mut bytes = 0;
+    rows(s, "pending")
+        .iter()
+        .take(100)
+        .take_while(|c| {
+            bytes += c.to_string().len() + 1;
+            bytes < 950000
+        })
+        .collect()
 }
 pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
     let pending = s["pending"].as_array_mut().unwrap();

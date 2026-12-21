@@ -5,3 +5,5 @@ The dev branch includes a GPUI task list and a local SQLite profile. Close the w
 Use Account to select the local profile or sign in with a personal account. See [server setup](https://github.com/yrmuq/hina-server/blob/dev/docs/development.md). Keep a backup before testing. A new hostname uses a new profile. Finish sync before moving a server. Pending writes cannot yet be automatically reconciled after a conflicting edit.
 
 The development AppImage is built for x86_64 on Ubuntu 26.04. It requires compatible system libraries and a working graphics driver. Native X11 startup is checked in CI. Native Wayland, Flatpak, notifications, image selection and a full localization catalog still need verification or implementation.
+
+Use Import ICS to preview a UTF-8 VTODO file up to 2 MB. Confirmation accepts up to 2,000 entries. The importer keeps task titles, dates, text, completion, URLs and simple daily recurrence. It skips existing import UIDs, unsupported recurrences and exceptions. Time and alarm information is omitted.

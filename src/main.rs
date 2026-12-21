@@ -1,3 +1,4 @@
+mod ics;
 use gpui::prelude::FluentBuilder;
 mod store;
 use gpui::*;
@@ -156,7 +157,7 @@ impl Hina {
         };
         self.busy = true;
         let state = self.state.clone();
-        let n = rows(&state, "pending").len().min(100);
+        let n = batch(&state).len();
         let p = rows(&state, "create").len();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -281,6 +282,51 @@ impl Hina {
     fn act(&mut self, a: &str, win: &mut Window, cx: &mut Context<Self>) {
         let (op, id) = a.split_once(':').unwrap_or((a, ""));
         match op {
+            "ics" if !self.busy && !bound(&self.state, "inbox").is_empty() => {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("ICS".into()),
+                });
+                let profile = self.state["id"].clone();
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(files))) = rx.await else {
+                        return;
+                    };
+                    let Some(path) = files.into_iter().next() else {
+                        return;
+                    };
+                    let preview = cx
+                        .background_executor()
+                        .spawn(async move { ics::read(&path) })
+                        .await;
+                    let _ = this.update(cx, |h, cx| {
+                        if profile != h.state["id"] {
+                            return;
+                        }
+                        h.back();
+                        match preview {
+                            Ok(p) => {
+                                h.draft = p;
+                                h.screen = "preview".into()
+                            }
+                            Err(e) => h.message = e,
+                        }
+                        cx.notify()
+                    });
+                })
+                .detach();
+            }
+            "import" => {
+                let mut s = self.state.clone();
+                ics::include(&mut s, &self.draft);
+                if self.save(s) {
+                    self.back();
+                    self.view = "inbox".into();
+                    self.sync(cx)
+                }
+            }
             "nav" => {
                 self.view = id.to_owned();
                 self.search.clear();
@@ -504,7 +550,7 @@ impl Render for Hina {
             )
             .child(self.button(
                 "find",
-                self.tr("⌕    Search", "⌕    Поиск"),
+                self.tr("Search", "Поиск"),
                 !self.search.is_empty(),
                 cx,
             ));
@@ -541,10 +587,11 @@ impl Render for Hina {
         sidebar = sidebar
             .child(menu.child(self.button(
                 "project",
-                self.tr("＋  Project", "＋  Проект"),
+                self.tr("+  Project", "+  Проект"),
                 false,
                 cx,
             )))
+            .child(self.button("ics", self.tr("Import ICS", "Импорт ICS"), false, cx))
             .child(self.button("server", self.tr("Account", "Аккаунт"), false, cx))
             .child(
                 row()
@@ -581,7 +628,7 @@ impl Render for Hina {
             let header = if self.search.is_empty() {
                 self.label(&self.view)
             } else {
-                format!("⌕  {}", self.search)
+                format!("{}", self.search)
             };
             let mut title = row()
                 .child(
@@ -591,7 +638,7 @@ impl Render for Hina {
                         .text_2xl()
                         .child(header),
                 )
-                .child(self.button("new", self.tr("＋  New task", "＋  Задача"), true, cx));
+                .child(self.button("new", self.tr("+  New task", "+  Задача"), true, cx));
             if self.view.parse::<uuid::Uuid>().is_ok() {
                 title = title.child(self.button(
                     "subproject",
@@ -711,6 +758,23 @@ impl Render for Hina {
                 form = form.child(Input::new(f))
             }
             let submit = match self.screen.as_str() {
+                "preview" => {
+                    form = form
+                        .child(format!(
+                            "ICS · {}   {} {}",
+                            rows(&self.draft, "tasks").len(),
+                            self.tr("Skipped", "Пропущено"),
+                            self.draft["skipped"]
+                        ))
+                        .child(self.tr(
+                            "Time and alarms will not be imported. Existing UIDs are skipped.",
+                            "Время и напоминания не переносятся. Повторные UID пропускаются.",
+                        ));
+                    for task in rows(&self.draft, "tasks").iter().take(12) {
+                        form = form.child(format!("{}    {}", txt(task, "day"), txt(task, "title")))
+                    }
+                    "import"
+                }
                 "connect" => {
                     form = form
                         .child(div().text_sm().child(self.tr(
