@@ -196,7 +196,37 @@ impl Session {
             self.call("projects", p)?;
         }
         let changes = batch(s);
-        self.call("sync", &json!({"changes":changes}))
+        let mut reply = match self.call("sync", &json!({"changes":changes})) {
+            Err(e) if e == "HTTP 409" => {
+                let mut blocked = Vec::new();
+                // The failed batch rolled back. Retry each task as one unit, keeping mutation IDs.
+                let mut groups = std::collections::BTreeMap::<String, Vec<&V>>::new();
+                for edit in changes {
+                    groups
+                        .entry(txt(&edit["body"], "id").into())
+                        .or_default()
+                        .push(edit);
+                }
+                for (id, group) in groups {
+                    match self.call("sync", &json!({"changes":group})) {
+                        Err(msg) if msg == "HTTP 409" => blocked.push(id),
+                        Err(other) => return Err(other),
+                        _ => (),
+                    }
+                }
+                let mut snapshot = self.call("sync", &json!({"changes":[]}))?;
+                snapshot["blocked"] = json!(blocked);
+                snapshot
+            }
+            other => other?,
+        };
+        if !reply["projects"].is_array() || !reply["tasks"].is_array() {
+            return Err("Invalid response".into());
+        }
+        if reply.get("blocked").is_none() {
+            reply["blocked"] = json!([])
+        }
+        Ok(reply)
     }
 }
 pub fn batch(s: &V) -> Vec<&V> {
@@ -211,8 +241,17 @@ pub fn batch(s: &V) -> Vec<&V> {
         .collect()
 }
 pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
+    let blocked = rows(reply, "blocked");
+    let mut drafts = rows(&s, "drafts").to_vec();
+    for task in rows(&s, "tasks") {
+        if blocked.contains(&task["id"]) {
+            drafts.push(task.clone());
+        }
+    }
+    s["drafts"] = json!(drafts);
     let pending = s["pending"].as_array_mut().unwrap();
     pending.drain(..n);
+    pending.retain(|c| !blocked.contains(&c["body"]["id"]));
     let mut tasks = rows(reply, "tasks").to_vec();
     for c in pending {
         tasks.retain(|t| t["id"] != c["body"]["id"]);
@@ -226,9 +265,58 @@ pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
     s["tasks"] = json!(tasks);
     s
 }
+pub fn keep_copy(s: &mut V) {
+    let mut copy = s["drafts"].as_array_mut().unwrap().remove(0);
+    for field in [
+        "by",
+        "byName",
+        "completedAt",
+        "successor",
+        "rev",
+        "icsUid",
+        "parent",
+        "parentId",
+    ] {
+        copy.as_object_mut().unwrap().remove(field);
+    }
+    copy["id"] = json!(uid());
+    copy["done"] = json!(false);
+    copy["deleted"] = json!(false);
+    copy["project"] = json!(bound(
+        s,
+        if txt(&copy, "day").is_empty() {
+            "inbox"
+        } else {
+            "date"
+        }
+    ));
+    apply(s, copy, false);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolate_conflict() {
+        let mut s = empty();
+        s["id"] = json!("u");
+        apply(
+            &mut s,
+            json!({"id":"a","title":"mine","project":"shared"}),
+            false,
+        );
+        apply(&mut s, json!({"id":"b","title":"accepted"}), false);
+        let mut reply = empty();
+        reply["blocked"] = json!(["a"]);
+        reply["tasks"] = json!([{"id":"a","title":"remote"},{"id":"b","title":"accepted"}]);
+        let mut out = reconcile(s, &reply, 2, 0);
+        assert!(rows(&out, "pending").is_empty());
+        assert_eq!(out["drafts"][0]["title"], "mine");
+        assert_eq!(out["tasks"][0]["title"], "remote");
+        keep_copy(&mut out);
+        assert_eq!(out["pending"][0]["body"]["project"], "inbox");
+        assert_ne!(out["pending"][0]["body"]["id"], "a");
+    }
     #[test]
     fn moving() {
         let mut s = empty();

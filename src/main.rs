@@ -327,6 +327,13 @@ impl Hina {
                     self.sync(cx)
                 }
             }
+            "copy" if !rows(&self.state, "drafts").is_empty() => {
+                let mut s = self.state.clone();
+                keep_copy(&mut s);
+                if self.save(s) {
+                    self.sync(cx)
+                }
+            }
             "nav" => {
                 self.view = id.to_owned();
                 self.search.clear();
@@ -605,6 +612,22 @@ impl Render for Hina {
             .p_6()
             .gap_4()
             .bg(rgb(0xffffff));
+        if let Some(task) = rows(&self.state, "drafts").first() {
+            pane = pane.child(
+                row()
+                    .child(div().flex_1().child(format!(
+                        "{} · {}",
+                        self.tr("Conflict, local draft", "Конфликт, локальная версия"),
+                        txt(task, "title")
+                    )))
+                    .child(self.button(
+                        "copy",
+                        self.tr("Save private copy", "Сохранить личную копию"),
+                        true,
+                        cx,
+                    )),
+            );
+        }
         if !self.message.is_empty() {
             pane = pane.child(div().text_color(rgb(0xb53842)).child(self.message.clone()))
         }
