@@ -16,6 +16,7 @@ fn send(body: String) {
         .args(["--app-name=Hina", "--", "Hina", &safe])
         .status();
 }
+
 pub fn events(state: &mut V, reply: &V, ru: bool) {
     let last = state["lastEvent"].as_i64();
     let mut latest = last.unwrap_or(0);
@@ -23,25 +24,29 @@ pub fn events(state: &mut V, reply: &V, ru: bool) {
     for event in rows(reply, "events") {
         let seq = event["id"].as_i64().unwrap_or(0);
         latest = latest.max(seq);
-        if last.is_none_or(|n| seq <= n) || event["action"] != "complete" {
+        if last.is_none_or(|n| seq <= n) {
             continue;
         }
-        if let Some(task) = rows(reply, "tasks")
+        let action = txt(event, "action");
+        let verb = match (action, ru) {
+            ("complete", true) => "выполнил(а)",
+            ("complete", false) => "completed",
+            ("create", true) => "добавил(а)",
+            ("create", false) => "created",
+            ("comment", true) => "прокомментировал(а)",
+            ("comment", false) => "commented on",
+            ("trash", true) => "удалил(а)",
+            ("trash", false) => "deleted",
+            ("edit", true) => "изменил(а)",
+            ("edit", false) => "updated",
+            _ => continue,
+        };
+        let title = rows(state, "tasks")
             .iter()
             .find(|t| t["id"] == event["task"])
-        {
-            let done = if ru {
-                "выполнил(а)"
-            } else {
-                "completed"
-            };
-            notices.push(format!(
-                "{} {} «{}»",
-                txt(event, "actor"),
-                done,
-                txt(task, "title")
-            ));
-        }
+            .map(|t| txt(t, "title"))
+            .unwrap_or("…");
+        notices.push(format!("{} {} «{}»", txt(event, "actor"), verb, title));
     }
     state["lastEvent"] = json!(latest);
     if !notices.is_empty() {
@@ -52,22 +57,39 @@ pub fn events(state: &mut V, reply: &V, ru: bool) {
         });
     }
 }
+
 pub fn reminders(state: &mut V) -> bool {
     let now = Local::now().timestamp();
+    let default_time = state["preferences"]["defaultReminderTime"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("09:00");
     let mut fresh = serde_json::Map::new();
     let mut notices = Vec::new();
     for t in rows(state, "tasks") {
         if t["done"] == true || t["deleted"] == true {
             continue;
         }
-        let Ok(min) = txt(t, "offset").parse::<i64>() else {
-            continue;
-        };
-        if !(0..=5256000).contains(&min) {
+        let mut offsets: Vec<i64> = Vec::new();
+        if let Ok(min) = txt(t, "offset").parse::<i64>() {
+            if (0..=5_256_000).contains(&min) {
+                offsets.push(min);
+            }
+        }
+        if let Some(arr) = t["reminders"].as_array() {
+            for r in arr {
+                if let Some(m) = r.as_i64().filter(|m| (0..=5_256_000).contains(m)) {
+                    if !offsets.contains(&m) {
+                        offsets.push(m);
+                    }
+                }
+            }
+        }
+        if offsets.is_empty() {
             continue;
         }
         let time = match txt(t, "time") {
-            "" => "09:00",
+            "" => default_time,
             v => v,
         };
         let Ok(due) =
@@ -78,13 +100,16 @@ pub fn reminders(state: &mut V) -> bool {
         let Some(local) = Local.from_local_datetime(&due).earliest() else {
             continue;
         };
-        let stamp = local.timestamp() - min * 60;
         let id = txt(t, "id");
-        if stamp <= now && now - stamp < 3600 {
-            if state["alerts"][id] != stamp {
-                notices.push(txt(t, "title").to_string())
+        for min in offsets {
+            let stamp = local.timestamp() - min * 60;
+            let key = format!("{id}:{min}");
+            if stamp <= now && now - stamp < 3600 {
+                if state["alerts"][&key] != stamp {
+                    notices.push(txt(t, "title").to_string());
+                }
+                fresh.insert(key, json!(stamp));
             }
-            fresh.insert(id.to_string(), json!(stamp));
         }
     }
     if !notices.is_empty() {

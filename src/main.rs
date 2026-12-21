@@ -1,61 +1,101 @@
+mod desktop_env;
+mod emoji;
+mod i18n;
 mod ics;
+mod links;
+mod markdown;
 mod notifications;
 mod photos;
 mod repeats;
-mod vault;
-use gpui::prelude::FluentBuilder;
 mod store;
+mod theme;
+mod vault;
+
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
     Root,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
 };
+use i18n::{Catalog, LangPref};
+use links::PathMapping;
 use serde_json::{Value as V, json};
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use store::*;
+use theme::{Palette, ThemePref};
 
-const PURPLE: u32 = 0x5947ba;
-const INK: u32 = 0x27263b;
-const MUTED: u32 = 0x747387;
-const NAV: &[(&str, &str, &str)] = &[
-    ("inbox", "Inbox", "Входящие"),
-    ("today", "Today", "Сегодня"),
-    ("tomorrow", "Tomorrow", "Завтра"),
-    ("next", "Next", "Далее"),
-    ("recurring", "Recurring", "Повторяющиеся"),
-    ("completed", "Completed", "Выполнено"),
-    ("trash", "Trash", "Корзина"),
+const NAV: &[(&str, &str, u32)] = &[
+    ("inbox", "📥", 2),
+    ("today", "☀️", 3),
+    ("tomorrow", "🌙", 4),
+    ("next", "📆", 5),
+    ("recurring", "🔁", 6),
+    ("completed", "✅", 7),
+    ("trash", "🗑", 8),
 ];
+
+const WEEKDAYS: &[&str] = &["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
 
 struct Hina {
     store: Store,
+    local_cfg: LocalSettings,
+    catalog: Catalog,
     state: V,
-    screen: String,
+    screen: String, // "list" | "settings" | "project" | "edit_project" | "subproject" | "share" | "preview"
     view: String,
-    inputs: Vec<Entity<InputState>>,
+    selected_task_id: Option<String>,
     draft: V,
-    ru: bool,
+    md_preview: bool,
+    collapsed_projects: HashSet<String>,
+    emoji_group: usize,
+    emoji_query: String,
+    // Persistent inputs
+    quick_input: Option<Entity<InputState>>,
+    search_input: Option<Entity<InputState>>,
+    // Dynamic inputs for active detail / modal / settings forms
+    inputs: Vec<Entity<InputState>>,
     message: String,
+    info_banner: String,
     busy: bool,
     session: Option<Session>,
     seed: String,
     search: String,
     preview: Option<std::sync::Arc<gpui::Image>>,
+    sessions_list: Vec<V>,
+    grants_list: Vec<V>,
+    recovery_remaining: i64,
+    autostart: bool,
+    quick_add_mode: bool,
 }
+
 fn row() -> Div {
     div().flex().flex_row().items_center().gap_2()
 }
 fn column() -> Div {
     div().flex().flex_col().gap_2()
 }
+
+fn initials(name: &str) -> String {
+    let chars: Vec<char> = name
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(2)
+        .collect();
+    if chars.is_empty() {
+        "?".into()
+    } else {
+        chars.into_iter().collect::<String>().to_uppercase()
+    }
+}
+
 impl Hina {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(quick_add_mode: bool, win: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::open();
-        let ru = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
-            .into_iter()
-            .filter_map(|k| std::env::var(k).ok())
-            .find(|s| !s.is_empty())
-            .is_some_and(|s| s.starts_with("ru"));
+        let local_cfg = store.load_local_settings();
+        let catalog = Catalog::load();
+        let autostart = desktop_env::is_autostart_enabled();
+
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -67,9 +107,9 @@ impl Hina {
                             h.store.save(&h.state);
                         }
                         if h.screen == "list" {
-                            h.sync(cx)
+                            h.sync(cx);
                         }
-                        cx.notify()
+                        cx.notify();
                     })
                     .is_err()
                 {
@@ -78,7 +118,8 @@ impl Hina {
             }
         })
         .detach();
-        // The compositor may expose a new X11 surface after the initial render.
+
+        // Ensure first-frame exposure refresh on X11.
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
@@ -86,6 +127,7 @@ impl Hina {
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
+
         let state = store.selected();
         if let Some(host) = state["host"].as_str().map(str::to_owned) {
             let id = txt(&state, "id").to_owned();
@@ -99,41 +141,102 @@ impl Hina {
                     if h.state["id"] == id && h.session.is_none() {
                         h.session = session;
                         if h.session.is_some() {
-                            h.sync(cx)
+                            h.sync(cx);
                         } else {
-                            h.message = h.tr("Sign in to sync", "Войди для синхронизации").into()
+                            h.message = h.t(107).to_owned();
                         }
-                        cx.notify()
+                        cx.notify();
                     }
                 });
             })
             .detach();
         }
+
+        let lang_pref = LangPref::from_str(&local_cfg.language);
+        let quick_ph = catalog.get(lang_pref, 14).to_owned();
+        let search_ph = catalog.get(lang_pref, 1).to_owned();
+        let quick_input = cx.new(|cx| InputState::new(win, cx).placeholder(quick_ph));
+        let search_input = cx.new(|cx| InputState::new(win, cx).placeholder(search_ph));
+
+        cx.subscribe_in(
+            &quick_input,
+            win,
+            |this, input, ev: &InputEvent, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let title = input.read(cx).value().trim().to_owned();
+                    if !title.is_empty() {
+                        this.quick_create_task(title, cx);
+                        input.update(cx, |s, cx| s.set_value("", win, cx));
+                    }
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(&search_input, win, |this, input, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                this.search = input.read(cx).value().trim().to_lowercase();
+                cx.notify();
+            }
+        })
+        .detach();
+
         Self {
-            state,
             store,
+            local_cfg,
+            catalog,
+            state,
             screen: "list".into(),
             view: "today".into(),
-            inputs: vec![],
+            selected_task_id: None,
             draft: V::Null,
-            ru,
+            md_preview: false,
+            collapsed_projects: HashSet::new(),
+            emoji_group: 6,
+            emoji_query: String::new(),
+            quick_input: Some(quick_input),
+            search_input: Some(search_input),
+            inputs: vec![],
             message: String::new(),
+            info_banner: String::new(),
             busy: false,
             session: None,
             seed: String::new(),
             search: String::new(),
             preview: None,
+            sessions_list: Vec::new(),
+            grants_list: Vec::new(),
+            recovery_remaining: 0,
+            autostart,
+            quick_add_mode,
         }
     }
-    fn tr(&self, en: &'static str, ru: &'static str) -> &'static str {
-        if self.ru { ru } else { en }
+
+    fn lang(&self) -> LangPref {
+        LangPref::from_str(&self.local_cfg.language)
     }
+
+    fn pal(&self) -> Palette {
+        theme::palette(ThemePref::from_str(&self.local_cfg.theme))
+    }
+
+    fn t(&self, id: u32) -> &str {
+        self.catalog.get(self.lang(), id)
+    }
+
+    fn is_ru(&self) -> bool {
+        self.catalog.is_ru(self.lang())
+    }
+
     fn label(&self, k: &str) -> String {
         if k == "date" {
-            return self.tr("By date", "По дате").into();
+            return self.t(9).into();
         }
-        if let Some((_, en, ru)) = NAV.iter().find(|x| x.0 == k) {
-            return self.tr(en, ru).into();
+        if let Some(tag) = k.strip_prefix("tag:") {
+            return format!("#{tag}");
+        }
+        if let Some((_, icon, id)) = NAV.iter().find(|x| x.0 == k) {
+            return format!("{icon} {}", self.t(*id));
         }
         rows(&self.state, "projects")
             .iter()
@@ -141,6 +244,7 @@ impl Hina {
             .map(|p| format!("{} {}", txt(p, "icon"), txt(p, "name")))
             .unwrap_or_default()
     }
+
     fn fields(&mut self, values: &[(&str, &str, bool)], win: &mut Window, cx: &mut Context<Self>) {
         self.inputs = values
             .iter()
@@ -152,19 +256,64 @@ impl Hina {
                         .masked(*secret)
                 })
             })
-            .collect()
+            .collect();
     }
+
     fn field(&self, i: usize, cx: &App) -> String {
-        self.inputs[i].read(cx).value().to_string()
+        self.inputs
+            .get(i)
+            .map(|inp| inp.read(cx).value().to_string())
+            .unwrap_or_default()
     }
+
     fn save(&mut self, s: V) -> bool {
         if !self.store.save(&s) {
-            self.message = "SQLite · write failed".into();
+            self.message = "HINA-DESK01 SQLite write failed".into();
             return false;
         }
         self.state = s;
         true
     }
+
+    fn quick_create_task(&mut self, title: String, cx: &mut Context<Self>) {
+        let d = match self.view.as_str() {
+            "today" => day(0),
+            "tomorrow" | "next" => day(1),
+            _ => String::new(),
+        };
+        let project = if rows(&self.state, "projects")
+            .iter()
+            .any(|p| p["id"] == self.view)
+        {
+            self.view.clone()
+        } else {
+            bound(&self.state, if d.is_empty() { "inbox" } else { "date" })
+        };
+        if project.is_empty() {
+            return;
+        }
+        let mut task = json!({
+            "id": uid(),
+            "project": project,
+            "title": title,
+            "priority": 4,
+            "day": d,
+            "sortOrder": format!("{:016x}", chrono::Utc::now().timestamp_millis())
+        });
+        if let Some(tag) = self.view.strip_prefix("tag:") {
+            task["tags"] = json!(tag);
+        }
+        let mut s = self.state.clone();
+        apply(&mut s, task, false);
+        if self.save(s) {
+            self.sync(cx);
+            if self.quick_add_mode {
+                cx.quit();
+            }
+        }
+        cx.notify();
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -198,38 +347,177 @@ impl Hina {
                     Ok(reply) => {
                         h.message.clear();
                         let mut updated = reconcile(h.state.clone(), &reply, n, p);
-                        notifications::events(&mut updated, &reply, h.ru);
+                        notifications::events(&mut updated, &reply, h.is_ru());
                         h.save(updated);
                     }
-                    Err(e) if e == "HTTP 401" => {
-                        h.message = h
-                            .tr(
-                                "Session expired. Sign in again.",
-                                "Сессия истекла. Войди снова.",
-                            )
-                            .into()
-                    }
+                    Err(e) if e == "HTTP 401" => h.message = h.t(106).to_owned(),
                     Err(e) => h.message = e,
                 }
-                cx.notify()
+                cx.notify();
             });
         })
-        .detach()
+        .detach();
     }
+
+    fn load_account_extras(&mut self, cx: &mut Context<Self>) {
+        let Some(mut session) = self.session.clone() else {
+            return;
+        };
+        let profile = txt(&self.state, "id").to_owned();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = session.renew(&profile);
+                    let sessions = session.call_method("GET", "sessions", None).ok();
+                    let grants = session.call_method("GET", "grants", None).ok();
+                    (sessions, grants)
+                })
+                .await;
+            let _ = this.update(cx, |h, cx| {
+                if let Some(s) = res.0 {
+                    h.sessions_list = rows(&s, "sessions").to_vec();
+                    h.recovery_remaining = s["recoveryCodesRemaining"].as_i64().unwrap_or(0);
+                }
+                if let Some(g) = res.1 {
+                    h.grants_list = rows(&g, "grants").to_vec();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_task_detail(&mut self, b: V, win: &mut Window, cx: &mut Context<Self>) {
+        self.selected_task_id = Some(txt(&b, "id").to_owned());
+        self.preview = None;
+        self.md_preview = false;
+        let total = txt(&b, "offset").parse::<u32>().ok();
+        let r_days = total.map(|m| (m / 1440).to_string()).unwrap_or_default();
+        let r_hours = total
+            .map(|m| ((m % 1440) / 60).to_string())
+            .unwrap_or_default();
+        let r_mins = total.map(|m| (m % 60).to_string()).unwrap_or_default();
+        let rec_interval = b["recurrence"]["interval"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "1".into());
+        let rec_end = b["recurrence"]["endDate"].as_str().unwrap_or("").to_owned();
+        let rec_max = b["recurrence"]["maxCount"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let tags_str = task_tags(&b).join(", ");
+        let title_ph = self.t(28).to_owned();
+        let day_ph = self.t(30).to_owned();
+        let time_ph = self.t(31).to_owned();
+        let desc_ph = self.t(52).to_owned();
+        let tags_ph = self.t(57).to_owned();
+        let url_ph = self.t(58).to_owned();
+        let file_ph = self.t(59).to_owned();
+        let d_ph = self.t(36).to_owned();
+        let h_ph = self.t(37).to_owned();
+        let m_ph = self.t(38).to_owned();
+        let sub_ph = self.t(56).to_owned();
+        let img_ph = self.t(64).to_owned();
+        let cmt_ph = self.t(66).to_owned();
+        let int_ph = self.t(47).to_owned();
+        let end_ph = self.t(50).to_owned();
+        let max_ph = self.t(51).to_owned();
+
+        self.fields(
+            &[
+                (&title_ph, txt(&b, "title"), false),      // 0
+                (&day_ph, txt(&b, "day"), false),          // 1
+                (&time_ph, txt(&b, "time"), false),        // 2
+                (&desc_ph, txt(&b, "description"), false), // 3
+                (&tags_ph, &tags_str, false),              // 4
+                (&url_ph, txt(&b, "url"), false),          // 5
+                (&file_ph, txt(&b, "fileUrl"), false),     // 6
+                (&d_ph, &r_days, false),                   // 7
+                (&h_ph, &r_hours, false),                  // 8
+                (&m_ph, &r_mins, false),                   // 9
+                (&sub_ph, "", false),                      // 10
+                (&img_ph, "", false),                      // 11
+                (&cmt_ph, "", false),                      // 12
+                (&int_ph, &rec_interval, false),           // 13
+                (&end_ph, &rec_end, false),                // 14
+                (&max_ph, &rec_max, false),                // 15
+            ],
+            win,
+            cx,
+        );
+        self.draft = b;
+    }
+
+    fn open_settings(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        self.screen = "settings".into();
+        self.selected_task_id = None;
+        self.seed = seed();
+        let host = self.state["host"].as_str().unwrap_or("https://").to_owned();
+        let login = txt(&self.state, "login").to_owned();
+        let rem_time = self.state["preferences"]["defaultReminderTime"]
+            .as_str()
+            .unwrap_or("09:00")
+            .to_owned();
+        let s_url = self.t(72).to_owned();
+        let s_login = self.t(73).to_owned();
+        let s_pw = self.t(74).to_owned();
+        let s_totp = self.t(75).to_owned();
+        let s_rc = self.t(76).to_owned();
+        let s_inv = self.t(77).to_owned();
+        let s_tok = self.t(85).to_owned();
+        let s_rem = self.t(96).to_owned();
+        let s_loc = self.t(97).to_owned();
+        let s_def_time = self.t(116).to_owned();
+
+        self.fields(
+            &[
+                (&s_url, &host, false),          // 0 server URL
+                (&s_login, &login, false),       // 1 login
+                (&s_pw, "", true),               // 2 password
+                (&s_totp, "", false),            // 3 TOTP
+                (&s_rc, "", false),              // 4 recovery code
+                (&s_inv, "", true),              // 5 invite
+                (&s_tok, "n8n", false),          // 6 token name
+                (&s_rem, "", false),             // 7 path map remote
+                (&s_loc, "", false),             // 8 path map local
+                (&s_def_time, &rem_time, false), // 9 default reminder time
+            ],
+            win,
+            cx,
+        );
+        self.load_account_extras(cx);
+    }
+
     fn connect(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
+        let host = self.field(0, cx).trim().trim_end_matches('/').to_owned();
         let session = Session {
-            host: self.field(0, cx),
+            host: host.clone(),
+            server_id: String::new(),
+            family: String::new(),
+            proof_key: String::new(),
             token: String::new(),
             refresh: String::new(),
             renew_at: 0,
         };
-        let mut data = json!({"device":"Linux","login":self.field(1,cx),"password":self.field(2,cx),"code":self.field(3,cx)});
-        if !self.field(4, cx).is_empty() {
-            data["invite"] = json!(self.field(4, cx));
-            data["secret"] = json!(self.seed)
+        let mut data = json!({
+            "device": "Linux",
+            "login": self.field(1, cx),
+            "password": self.field(2, cx),
+            "code": self.field(3, cx),
+        });
+        let rc = self.field(4, cx).trim().to_owned();
+        if !rc.is_empty() {
+            data["recoveryCode"] = json!(rc);
+        }
+        let inv = self.field(5, cx).trim().to_owned();
+        if !inv.is_empty() {
+            data["invite"] = json!(inv);
+            data["secret"] = json!(self.seed);
         }
         self.busy = true;
         cx.spawn(async move |this, cx| {
@@ -243,13 +531,19 @@ impl Hina {
                     Ok(r) => {
                         let id = txt(&r, "id").to_owned();
                         if id.parse::<uuid::Uuid>().is_err() || session.credentials(&r).is_err() {
-                            h.message = "Invalid response".into();
+                            h.message = "HINA-DESK04 Invalid response".into();
                             cx.notify();
                             return;
                         }
-                        let profile = format!("{}|{}", session.host.trim_end_matches('/'), id);
+                        // Key profile by permanent serverId|userId so future domain changes keep all local data.
+                        let profile = if !session.server_id.is_empty() {
+                            format!("{}|{id}", session.server_id)
+                        } else {
+                            format!("{}|{id}", session.host)
+                        };
                         let mut local = h.store.load(&profile);
                         local["host"] = json!(session.host);
+                        local["serverId"] = json!(session.server_id);
                         local["login"] = r["login"].clone();
                         if !h.save(local) {
                             cx.notify();
@@ -263,75 +557,546 @@ impl Hina {
                             })
                             .detach();
                         h.session = Some(session);
-                        h.back();
+                        if let Some(codes) = r["recoveryCodes"].as_array() {
+                            let joined: Vec<&str> = codes.iter().filter_map(V::as_str).collect();
+                            h.info_banner = format!("{} {}", h.t(114), joined.join("  "));
+                        }
+                        h.screen = "list".into();
+                        h.inputs.clear();
                         h.view = "today".into();
                         h.sync(cx);
                     }
                     Err(e) => h.message = e,
                 }
-                cx.notify()
+                cx.notify();
             });
         })
         .detach();
     }
+
+    fn change_server_domain(&mut self, cx: &mut Context<Self>) {
+        let Some(mut session) = self.session.clone() else {
+            return;
+        };
+        let new_host = self.field(0, cx).trim().trim_end_matches('/').to_owned();
+        if new_host.is_empty() || new_host == session.host {
+            return;
+        }
+        let profile = txt(&self.state, "id").to_owned();
+        self.busy = true;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    session.verify_new_domain(&new_host)?;
+                    session.host = new_host;
+                    let _ = session.remember(&profile);
+                    Ok::<_, String>(session)
+                })
+                .await;
+            let _ = this.update(cx, |h, cx| {
+                h.busy = false;
+                match res {
+                    Ok(updated) => {
+                        let mut st = h.state.clone();
+                        st["host"] = json!(updated.host);
+                        h.save(st);
+                        h.session = Some(updated);
+                        h.message.clear();
+                        h.info_banner = "Server domain verified and updated.".into();
+                        h.sync(cx);
+                    }
+                    Err(e) => h.message = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn back(&mut self) {
         self.preview = None;
         self.screen = "list".into();
+        self.selected_task_id = None;
         self.inputs.clear();
         self.seed.clear();
-        self.message.clear()
+        self.message.clear();
     }
-    fn apply(&mut self, b: V, project: bool, cx: &mut Context<Self>) {
+
+    fn apply_and_sync(&mut self, b: V, project: bool, close_detail: bool, cx: &mut Context<Self>) {
         let mut s = self.state.clone();
         apply(&mut s, b, project);
         if self.save(s) {
-            self.back();
-            self.sync(cx)
+            if close_detail {
+                self.back();
+            }
+            self.sync(cx);
         }
     }
-    fn edit(&mut self, b: V, win: &mut Window, cx: &mut Context<Self>) {
-        self.screen = "edit".into();
-        self.fields(
-            &[
-                (self.tr("Title", "Название"), txt(&b, "title"), false),
-                (
-                    self.tr("Date YYYY-MM-DD", "Дата ГГГГ-ММ-ДД"),
-                    txt(&b, "day"),
-                    false,
-                ),
-                (self.tr("Time HH:mm", "Время ЧЧ:ММ"), txt(&b, "time"), false),
-                (
-                    self.tr("Description", "Описание"),
-                    txt(&b, "description"),
-                    false,
-                ),
-                (self.tr("Tags", "Теги"), txt(&b, "tags"), false),
-                ("URL", txt(&b, "url"), false),
-                (
-                    self.tr("File or folder", "Файл или папка"),
-                    txt(&b, "fileUrl"),
-                    false,
-                ),
-                (
-                    self.tr("Reminder in minutes before", "Напомнить за минут"),
-                    txt(&b, "offset"),
-                    false,
-                ),
-                (self.tr("New subtask", "Новая подзадача"), "", false),
-                (
-                    self.tr("Image URL (HTTPS)", "Ссылка на изображение (HTTPS)"),
-                    "",
-                    false,
-                ),
-            ],
-            win,
-            cx,
-        );
-        self.draft = b;
+
+    fn reorder_task(&mut self, id: &str, delta: i32, cx: &mut Context<Self>) {
+        let now = day(0);
+        let next = day(1);
+        let mut visible: Vec<V> = rows(&self.state, "tasks")
+            .iter()
+            .filter(|t| matches_view(&self.state, t, &self.view, &now, &next))
+            .cloned()
+            .collect();
+        visible.sort_by(|a, b| {
+            txt(a, "sortOrder")
+                .cmp(txt(b, "sortOrder"))
+                .then_with(|| txt(a, "day").cmp(txt(b, "day")))
+        });
+        let Some(pos) = visible.iter().position(|t| t["id"] == id) else {
+            return;
+        };
+        let target = (pos as i32 + delta).clamp(0, visible.len().saturating_sub(1) as i32) as usize;
+        if target == pos {
+            return;
+        }
+        visible.swap(pos, target);
+        let mut s = self.state.clone();
+        for (idx, mut t) in visible.into_iter().enumerate() {
+            t["sortOrder"] = json!(format!("{idx:06}"));
+            apply(&mut s, t, false);
+        }
+        if self.save(s) {
+            self.sync(cx);
+        }
     }
+
+    fn save_detail(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.draft.is_object() {
+            return;
+        }
+        let mut b = self.draft.clone();
+        let title = self.field(0, cx).trim().to_owned();
+        let d = self.field(1, cx).trim().to_owned();
+        let tm = self.field(2, cx).trim().to_owned();
+        let desc = self.field(3, cx);
+        let tags_raw = self.field(4, cx).trim().to_owned();
+        let url_str = self.field(5, cx).trim().to_owned();
+        let file_url = self.field(6, cx).trim().to_owned();
+        let d_val = self.field(7, cx).trim().parse::<u32>().ok();
+        let h_val = self.field(8, cx).trim().parse::<u32>().ok();
+        let m_val = self.field(9, cx).trim().parse::<u32>().ok();
+        let offset_str = if d_val.is_none() && h_val.is_none() && m_val.is_none() {
+            String::new()
+        } else {
+            (d_val.unwrap_or(0) * 1440 + h_val.unwrap_or(0) * 60 + m_val.unwrap_or(0)).to_string()
+        };
+
+        let link = self.field(11, cx).trim().to_owned();
+        if !link.is_empty() {
+            let mut images = rows(&b, "images").to_vec();
+            if images.len() >= 100
+                || !url::Url::parse(&link).is_ok_and(|u| {
+                    u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
+                })
+            {
+                self.message = "HINA-DESK05 HTTPS image URL required".into();
+                cx.notify();
+                return;
+            }
+            images.push(json!({"url": link}));
+            b["images"] = json!(images);
+        }
+
+        let sub = self.field(10, cx).trim().to_owned();
+        if !sub.is_empty() {
+            let mut subs = rows(&b, "subtasks").to_vec();
+            if subs.len() < 100 && sub.len() <= 1024 {
+                subs.push(json!({"id": uid(), "title": sub, "done": false}));
+                b["subtasks"] = json!(subs);
+            }
+        }
+
+        let cmt = self.field(12, cx).trim().to_owned();
+        if !cmt.is_empty() {
+            let mut comments = rows(&b, "comments").to_vec();
+            if comments.len() < 100 && cmt.len() <= 4096 {
+                comments.push(json!({
+                    "id": uid(),
+                    "author": txt(&self.state, "login"),
+                    "text": cmt,
+                    "created": chrono::Utc::now().to_rfc3339()
+                }));
+                b["comments"] = json!(comments);
+            }
+        }
+
+        b["title"] = json!(title);
+        b["day"] = json!(d);
+        b["time"] = json!(tm);
+        b["description"] = json!(desc);
+        b["tags"] = json!(tags_raw);
+        b["url"] = json!(url_str);
+        b["fileUrl"] = json!(file_url);
+        b["offset"] = json!(offset_str);
+
+        if b["daily"] == true {
+            let interval = self
+                .field(13, cx)
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(1)
+                .clamp(1, 365);
+            let end_date = self.field(14, cx).trim().to_owned();
+            let max_count = self
+                .field(15, cx)
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n > 0);
+            let mut rec = b["recurrence"].as_object().cloned().unwrap_or_default();
+            rec.entry("mode").or_insert_with(|| json!("scheduled"));
+            rec.entry("freq").or_insert_with(|| {
+                json!(
+                    b["repeat"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("daily")
+                )
+            });
+            rec.insert("interval".into(), json!(interval));
+            if !end_date.is_empty() {
+                if end_date.parse::<chrono::NaiveDate>().is_err() {
+                    self.message = "HINA-DESK04 Invalid recurrence end date".into();
+                    cx.notify();
+                    return;
+                }
+                rec.insert("endDate".into(), json!(end_date));
+            } else {
+                rec.remove("endDate");
+            }
+            if let Some(mc) = max_count {
+                rec.insert("maxCount".into(), json!(mc));
+            } else {
+                rec.remove("maxCount");
+            }
+            b["recurrence"] = V::Object(rec);
+        } else {
+            b.as_object_mut().unwrap().remove("recurrence");
+        }
+
+        if b["day"] != self.draft["day"] {
+            b["anchorDay"] = V::Null;
+        }
+        let d_check = txt(&b, "day");
+        if txt(&b, "title").is_empty()
+            || ((!d_check.is_empty() || b["daily"] == true)
+                && d_check.parse::<chrono::NaiveDate>().is_err())
+            || (!txt(&b, "time").is_empty()
+                && chrono::NaiveTime::parse_from_str(txt(&b, "time"), "%H:%M").is_err())
+        {
+            self.message = "HINA-DESK04 Check title, date (YYYY-MM-DD), and time (HH:mm)".into();
+            cx.notify();
+            return;
+        }
+        self.apply_and_sync(b, false, true, cx);
+    }
+
     fn act(&mut self, a: &str, win: &mut Window, cx: &mut Context<Self>) {
         let (op, id) = a.split_once(':').unwrap_or((a, ""));
         match op {
+            "nav" => {
+                self.view = id.to_owned();
+                self.screen = "list".into();
+                self.selected_task_id = None;
+                self.inputs.clear();
+                self.message.clear();
+            }
+            "toggle_collapse" => {
+                if !self.collapsed_projects.remove(id) {
+                    self.collapsed_projects.insert(id.to_owned());
+                }
+            }
+            "back" => self.back(),
+            "close_detail" => {
+                self.selected_task_id = None;
+                self.preview = None;
+                self.inputs.clear();
+            }
+            "sync" => self.sync(cx),
+            "settings" => self.open_settings(win, cx),
+            "theme" => {
+                self.local_cfg.theme = id.to_owned();
+                self.store.save_local_settings(&self.local_cfg);
+            }
+            "lang" => {
+                self.local_cfg.language = id.to_owned();
+                self.store.save_local_settings(&self.local_cfg);
+            }
+            "autostart" => {
+                let target = !self.autostart;
+                match desktop_env::set_autostart(target) {
+                    Ok(()) => self.autostart = target,
+                    Err(e) => self.message = e,
+                }
+            }
+            "sort" => {
+                let mut s = self.state.clone();
+                if !s["preferences"].is_object() {
+                    s["preferences"] = json!({});
+                }
+                s["preferences"]["sortMode"] = json!(id);
+                self.save(s);
+                if let Some(mut session) = self.session.clone() {
+                    let profile = txt(&self.state, "id").to_owned();
+                    let mode = id.to_owned();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = session.renew(&profile);
+                            let _ = session.call_method(
+                                "PATCH",
+                                "preferences",
+                                Some(&json!({"sortMode": mode})),
+                            );
+                        })
+                        .detach();
+                }
+            }
+            "toggle_show_completed" => {
+                if let Some(mut proj) = rows(&self.state, "projects")
+                    .iter()
+                    .find(|p| p["id"] == self.view)
+                    .cloned()
+                {
+                    let next_val = proj["showCompleted"] != true;
+                    proj["showCompleted"] = json!(next_val);
+                    let mut s = self.state.clone();
+                    if let Some(arr) = s["projects"].as_array_mut() {
+                        if let Some(slot) = arr.iter_mut().find(|p| p["id"] == self.view) {
+                            *slot = proj;
+                        }
+                    }
+                    self.save(s);
+                    if let Some(mut session) = self.session.clone() {
+                        let pid = self.view.clone();
+                        let profile = txt(&self.state, "id").to_owned();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = session.renew(&profile);
+                                let _ = session.call_method(
+                                    "PATCH",
+                                    &format!("projects/{pid}"),
+                                    Some(&json!({"showCompleted": next_val})),
+                                );
+                            })
+                            .detach();
+                    }
+                }
+            }
+            "add_mapping" => {
+                let remote = self.field(7, cx).trim().to_owned();
+                let local = self.field(8, cx).trim().to_owned();
+                if !remote.is_empty() && !local.is_empty() {
+                    self.local_cfg
+                        .path_mappings
+                        .push(PathMapping { remote, local });
+                    self.store.save_local_settings(&self.local_cfg);
+                    self.open_settings(win, cx);
+                }
+            }
+            "del_mapping" => {
+                if let Ok(idx) = id.parse::<usize>() {
+                    if idx < self.local_cfg.path_mappings.len() {
+                        self.local_cfg.path_mappings.remove(idx);
+                        self.store.save_local_settings(&self.local_cfg);
+                    }
+                }
+            }
+            "save_bindings" => {
+                let def_time = self.field(9, cx).trim().to_owned();
+                if chrono::NaiveTime::parse_from_str(&def_time, "%H:%M").is_err() {
+                    self.message = "HINA-DESK04 Time must be HH:mm".into();
+                    cx.notify();
+                    return;
+                }
+                let mut s = self.state.clone();
+                if !s["preferences"].is_object() {
+                    s["preferences"] = json!({});
+                }
+                s["preferences"]["defaultReminderTime"] = json!(def_time);
+                let prefs_payload = s["preferences"].clone();
+                self.save(s);
+                if let Some(mut session) = self.session.clone() {
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = session.renew(&profile);
+                            let _ =
+                                session.call_method("PATCH", "preferences", Some(&prefs_payload));
+                        })
+                        .detach();
+                }
+                self.info_banner = "Preferences saved.".into();
+            }
+            "bind_inbox" | "bind_date" => {
+                let mut s = self.state.clone();
+                if !s["preferences"].is_object() {
+                    s["preferences"] = json!({});
+                }
+                let key = if op == "bind_inbox" {
+                    "inboxProject"
+                } else {
+                    "dateProject"
+                };
+                s["preferences"][key] = json!(id);
+                let prefs_payload = s["preferences"].clone();
+                self.save(s);
+                if let Some(mut session) = self.session.clone() {
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = session.renew(&profile);
+                            let _ =
+                                session.call_method("PATCH", "preferences", Some(&prefs_payload));
+                        })
+                        .detach();
+                }
+            }
+            "create_token" if !self.busy => {
+                if let Some(mut session) = self.session.clone() {
+                    let kind = id.to_owned();
+                    let name = self.field(6, cx).trim().to_owned();
+                    let profile = txt(&self.state, "id").to_owned();
+                    self.busy = true;
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                session.renew(&profile)?;
+                                session.call(
+                                    "grants",
+                                    &json!({
+                                        "kind": kind,
+                                        "name": if name.is_empty() { kind.clone() } else { name },
+                                        "allProjects": true,
+                                        "write": true,
+                                        "expiresInDays": 90
+                                    }),
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            h.busy = false;
+                            match res {
+                                Ok(tok) => {
+                                    h.info_banner = format!(
+                                        "New {} token (copy now): {}",
+                                        txt(&tok, "kind"),
+                                        txt(&tok, "token")
+                                    );
+                                    h.load_account_extras(cx);
+                                }
+                                Err(e) => h.message = e,
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            "revoke_grant" if !self.busy => {
+                if let Some(mut session) = self.session.clone() {
+                    let gid = id.to_owned();
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.spawn(async move |this, cx| {
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let _ = session.renew(&profile);
+                                session.call_method("DELETE", &format!("grants/{gid}"), None)
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| h.load_account_extras(cx));
+                    })
+                    .detach();
+                }
+            }
+            "revoke_session" if !self.busy => {
+                if let Some(mut session) = self.session.clone() {
+                    let sid = id.to_owned();
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.spawn(async move |this, cx| {
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let _ = session.renew(&profile);
+                                session.call_method("DELETE", &format!("sessions/{sid}"), None)
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| h.load_account_extras(cx));
+                    })
+                    .detach();
+                }
+            }
+            "change_domain" => self.change_server_domain(cx),
+            "login" => self.connect(cx),
+            "logout" if !self.busy => {
+                if let Some(session) = self.session.take() {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = session.call("logout", &json!({}));
+                        })
+                        .detach();
+                }
+                self.store.select("local");
+                self.state = self.store.load("local");
+                self.view = "today".into();
+                self.back();
+            }
+            "local" if !self.busy => {
+                self.session = None;
+                self.store.select("local");
+                self.state = self.store.load("local");
+                self.view = "today".into();
+                self.back();
+            }
+            "open_url" => {
+                let u = self.field(5, cx);
+                if let Err(e) = links::open_web_url(&u) {
+                    self.message = e;
+                }
+            }
+            "open_file" => {
+                let f = self.field(6, cx);
+                if let Err(e) = links::open_resource(&f, &self.local_cfg.path_mappings) {
+                    self.message = e;
+                }
+            }
+            "paste_photo" if !self.busy => {
+                let photos = self.store.1.clone();
+                let profile = txt(&self.state, "id").to_owned();
+                let task = self.draft["id"].clone();
+                self.busy = true;
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let bytes = desktop_env::read_clipboard_image()?;
+                            photos.stage_bytes(&profile, &bytes)
+                        })
+                        .await;
+                    let _ = this.update(cx, |h, cx| {
+                        h.busy = false;
+                        if h.draft["id"] == task {
+                            match res {
+                                Ok(entry) => {
+                                    let mut images = rows(&h.draft, "images").to_vec();
+                                    images.push(entry);
+                                    h.draft["images"] = json!(images);
+                                    h.message.clear();
+                                }
+                                Err(e) => h.message = e,
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             "photos" if !self.busy => {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -357,7 +1122,7 @@ impl Hina {
                         .await;
                     let _ = this.update(cx, |h, cx| {
                         h.busy = false;
-                        if h.screen == "edit" && h.draft["id"] == task {
+                        if h.draft["id"] == task {
                             match result {
                                 Ok(files) => {
                                     let mut images = rows(&h.draft, "images").to_vec();
@@ -368,7 +1133,7 @@ impl Hina {
                                 Err(e) => h.message = e,
                             }
                         }
-                        cx.notify()
+                        cx.notify();
                     });
                 })
                 .detach();
@@ -394,10 +1159,10 @@ impl Hina {
                             let result = (|| {
                                 if item.get("uploadId").is_some() {
                                     if let Some(s) = session.as_mut() {
-                                        s.renew(&profile)?
+                                        s.renew(&profile)?;
                                     }
                                 }
-                                photos.preview(session.as_ref(), &profile, &item)
+                                photos.preview(session.as_ref(), &profile, &item, false)
                             })();
                             (result, session)
                         })
@@ -405,16 +1170,16 @@ impl Hina {
                     let _ = this.update(cx, |h, cx| {
                         h.busy = false;
                         h.session = session;
-                        if h.screen == "edit" && h.draft["id"] == task {
+                        if h.draft["id"] == task {
                             match result {
                                 Ok(image) => {
                                     h.preview = Some(image);
-                                    h.message.clear()
+                                    h.message.clear();
                                 }
                                 Err(e) => h.message = e,
                             }
                         }
-                        cx.notify()
+                        cx.notify();
                     });
                 })
                 .detach();
@@ -456,11 +1221,11 @@ impl Hina {
                         match preview {
                             Ok(p) => {
                                 h.draft = p;
-                                h.screen = "preview".into()
+                                h.screen = "preview".into();
                             }
                             Err(e) => h.message = e,
                         }
-                        cx.notify()
+                        cx.notify();
                     });
                 })
                 .detach();
@@ -471,76 +1236,29 @@ impl Hina {
                 if self.save(s) {
                     self.back();
                     self.view = "inbox".into();
-                    self.sync(cx)
+                    self.sync(cx);
                 }
             }
             "copy" if !rows(&self.state, "drafts").is_empty() => {
                 let mut s = self.state.clone();
                 keep_copy(&mut s);
                 if self.save(s) {
-                    self.sync(cx)
+                    self.sync(cx);
                 }
             }
-            "nav" => {
-                self.view = id.to_owned();
-                self.search.clear();
-                self.back()
-            }
-            "back" => self.back(),
-            "sync" => self.sync(cx),
-            "local" if !self.busy => {
-                self.session = None;
-                self.store.select("local");
-                self.state = self.store.load("local");
-                self.view = "today".into();
-                self.back()
-            }
-            "lang" => self.ru = !self.ru,
-            "find" => {
-                self.screen = "search".into();
-                let text = self.search.clone();
-                self.fields(&[(self.tr("Search", "Поиск"), &text, false)], win, cx)
-            }
-            "filter" => {
-                self.search = self.field(0, cx).to_lowercase();
-                self.back()
-            }
-            "server" => {
-                self.screen = "connect".into();
-                self.seed = seed();
-                let host = self.state["host"].as_str().unwrap_or("https://").to_owned();
-                let login = txt(&self.state, "login").to_owned();
-                self.fields(
-                    &[
-                        ("https://", &host, false),
-                        (self.tr("Login", "Логин"), &login, false),
-                        (self.tr("Password", "Пароль"), "", true),
-                        ("TOTP", "", false),
-                        (
-                            self.tr(
-                                "Invitation · registration only",
-                                "Приглашение · для регистрации",
-                            ),
-                            "",
-                            true,
-                        ),
-                    ],
-                    win,
-                    cx,
-                )
-            }
-            "login" => self.connect(cx),
             "share" => {
                 self.screen = "share".into();
-                self.fields(
-                    &[(self.tr("Member login", "Логин участника"), "", false)],
-                    win,
-                    cx,
-                )
+                self.selected_task_id = None;
+                let ph = self.t(110).to_owned();
+                self.fields(&[(&ph, "", false)], win, cx);
             }
             "invite" if !self.busy => {
                 if let Some(mut session) = self.session.clone() {
-                    let request = json!({"project":self.view,"share":self.field(0,cx),"account":self.state["id"]});
+                    let request = json!({
+                        "project": self.view,
+                        "share": self.field(0, cx),
+                        "account": self.state["id"]
+                    });
                     self.busy = true;
                     cx.spawn(async move |this, cx| {
                         let profile = txt(&request, "account").to_owned();
@@ -557,12 +1275,12 @@ impl Hina {
                             h.busy = false;
                             h.session = Some(session);
                             if let Err(e) = r {
-                                h.message = e
+                                h.message = e;
                             } else {
                                 h.back();
-                                h.sync(cx)
+                                h.sync(cx);
                             }
-                            cx.notify()
+                            cx.notify();
                         });
                     })
                     .detach();
@@ -570,161 +1288,231 @@ impl Hina {
             }
             "project" | "subproject" => {
                 self.screen = op.into();
-                self.fields(
-                    &[
-                        (self.tr("Name", "Название"), "", false),
-                        ("Emoji", "📂", false),
-                    ],
-                    win,
-                    cx,
-                )
+                self.selected_task_id = None;
+                self.draft = json!({"icon": "📂", "color": ""});
+                self.emoji_query.clear();
+                let name_ph = self.t(28).to_owned();
+                let eq_ph = self.t(109).to_owned();
+                self.fields(&[(&name_ph, "", false), (&eq_ph, "", false)], win, cx);
             }
-            "create" => {
-                let name = self.field(0, cx);
-                if !matches!(name.trim(), "" | "date" | "inbox") {
-                    let mut p = json!({"id":uid(),"name":name.trim(),"icon":self.field(1,cx)});
-                    if self.screen == "subproject" {
-                        p["parent"] = json!(self.view)
-                    }
-                    self.apply(p, true, cx)
-                }
-            }
-            "new" => {
-                let d = match self.view.as_str() {
-                    "today" => day(0),
-                    "tomorrow" | "next" => day(1),
-                    _ => String::new(),
-                };
-                let project = if rows(&self.state, "projects")
+            "edit_project" => {
+                if let Some(p) = rows(&self.state, "projects")
                     .iter()
-                    .any(|p| p["id"] == self.view)
+                    .find(|p| p["id"] == self.view)
+                    .cloned()
                 {
-                    self.view.clone()
-                } else {
-                    bound(&self.state, if d.is_empty() { "inbox" } else { "date" })
-                };
-                if !project.is_empty() {
-                    self.edit(
-                        json!({"id":uid(),"project":project,"priority":4,"day":d}),
+                    self.screen = "edit_project".into();
+                    self.selected_task_id = None;
+                    let cur_name = txt(&p, "name").to_owned();
+                    self.draft = p;
+                    self.emoji_query.clear();
+                    let name_ph = self.t(28).to_owned();
+                    let eq_ph = self.t(109).to_owned();
+                    self.fields(
+                        &[(&name_ph, &cur_name, false), (&eq_ph, "", false)],
                         win,
                         cx,
-                    )
+                    );
                 }
             }
-            "edit" | "check" | "trash" => {
+            "delete_project" => {
+                let pid = self.view.clone();
+                let mut s = self.state.clone();
+                if let Some(arr) = s["projects"].as_array_mut() {
+                    arr.retain(|p| p["id"] != pid && p["parent"] != pid);
+                }
+                self.save(s);
+                if let Some(mut session) = self.session.clone() {
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = session.renew(&profile);
+                            let _ = session.call_method("DELETE", &format!("projects/{pid}"), None);
+                        })
+                        .detach();
+                }
+                self.view = "today".into();
+                self.back();
+            }
+            "emoji_group" => {
+                if let Ok(g) = id.parse::<usize>() {
+                    self.emoji_group = g;
+                    self.emoji_query.clear();
+                }
+            }
+            "emoji_search" => {
+                self.emoji_query = self.field(1, cx);
+            }
+            "pick_emoji" => {
+                self.draft["icon"] = json!(id);
+            }
+            "proj_color" => {
+                self.draft["color"] = json!(id);
+            }
+            "create_project" => {
+                let name = self.field(0, cx).trim().to_owned();
+                if !matches!(name.as_str(), "" | "date" | "inbox") {
+                    let icon = {
+                        let raw = txt(&self.draft, "icon");
+                        if raw.is_empty() {
+                            "📂".to_owned()
+                        } else {
+                            raw.to_owned()
+                        }
+                    };
+                    let color = txt(&self.draft, "color").to_owned();
+                    if self.screen == "edit_project" {
+                        let pid = txt(&self.draft, "id").to_owned();
+                        let mut s = self.state.clone();
+                        if let Some(arr) = s["projects"].as_array_mut() {
+                            if let Some(slot) = arr.iter_mut().find(|p| p["id"] == pid) {
+                                slot["name"] = json!(name);
+                                slot["icon"] = json!(icon);
+                                slot["color"] = json!(color);
+                            }
+                        }
+                        self.save(s);
+                        if let Some(mut session) = self.session.clone() {
+                            let profile = txt(&self.state, "id").to_owned();
+                            let body = json!({"name": name, "icon": icon, "color": color});
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = session.renew(&profile);
+                                    let _ = session.call_method(
+                                        "PATCH",
+                                        &format!("projects/{pid}"),
+                                        Some(&body),
+                                    );
+                                })
+                                .detach();
+                        }
+                        self.back();
+                    } else {
+                        let mut p = json!({
+                            "id": uid(),
+                            "name": name,
+                            "icon": icon,
+                            "color": color
+                        });
+                        if self.screen == "subproject" {
+                            p["parent"] = json!(self.view);
+                        }
+                        self.apply_and_sync(p, true, true, cx);
+                    }
+                }
+            }
+            "edit" => {
+                if let Some(t) = rows(&self.state, "tasks")
+                    .iter()
+                    .find(|t| t["id"] == id)
+                    .cloned()
+                {
+                    self.open_task_detail(t, win, cx);
+                }
+            }
+            "check" | "trash" => {
                 if let Some(mut t) = rows(&self.state, "tasks")
                     .iter()
                     .find(|t| t["id"] == id)
                     .cloned()
                 {
-                    if op == "edit" {
-                        self.edit(t, win, cx)
-                    } else {
-                        if op == "check" && t["daily"] == true && t["done"] == true {
-                            return;
-                        }
-                        let key = if op == "check" { "done" } else { "deleted" };
-                        t[key] = json!(t[key] != true);
-                        self.apply(t, false, cx)
+                    if op == "check" && t["daily"] == true && t["done"] == true {
+                        return;
                     }
+                    let key = if op == "check" { "done" } else { "deleted" };
+                    t[key] = json!(t[key] != true);
+                    let was_selected = self.selected_task_id.as_deref() == Some(id);
+                    self.apply_and_sync(t, false, was_selected, cx);
                 }
             }
+            "move_up" => self.reorder_task(id, -1, cx),
+            "move_down" => self.reorder_task(id, 1, cx),
             "pick" => self.draft["project"] = json!(id),
             "priority" => self.draft["priority"] = json!(id.parse::<u8>().unwrap_or(4)),
+            "task_color" => self.draft["color"] = json!(id),
+            "quick_day" => {
+                let val = match id {
+                    "today" => day(0),
+                    "tomorrow" => day(1),
+                    _ => String::new(),
+                };
+                self.draft["day"] = json!(val.clone());
+                if let Some(inp) = self.inputs.get(1) {
+                    inp.update(cx, |s, cx| s.set_value(val, win, cx));
+                }
+            }
+            "md_toggle" => self.md_preview = !self.md_preview,
             "repeat" => {
                 self.draft["daily"] = json!(!id.is_empty());
                 self.draft["repeat"] = json!(id);
+                if id.is_empty() {
+                    self.draft.as_object_mut().unwrap().remove("recurrence");
+                } else {
+                    let mut rec = self.draft["recurrence"]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
+                    rec.entry("mode").or_insert_with(|| json!("scheduled"));
+                    rec.insert("freq".into(), json!(id));
+                    rec.entry("interval").or_insert_with(|| json!(1));
+                    self.draft["recurrence"] = V::Object(rec);
+                }
+            }
+            "rec_mode" => {
+                let mut rec = self.draft["recurrence"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("mode".into(), json!(id));
+                self.draft["recurrence"] = V::Object(rec);
+            }
+            "rec_monthly" => {
+                let mut rec = self.draft["recurrence"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("monthlyMode".into(), json!(id));
+                self.draft["recurrence"] = V::Object(rec);
+            }
+            "rec_wd" => {
+                let mut rec = self.draft["recurrence"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                let mut list: Vec<String> = rec
+                    .get("byWeekday")
+                    .and_then(V::as_array)
+                    .map(|a| a.iter().filter_map(V::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default();
+                if let Some(pos) = list.iter().position(|w| w == id) {
+                    list.remove(pos);
+                } else {
+                    list.push(id.to_owned());
+                }
+                rec.insert("byWeekday".into(), json!(list));
+                self.draft["recurrence"] = V::Object(rec);
             }
             "child" | "dropchild" => {
                 if let Some(items) = self.draft["subtasks"].as_array_mut() {
                     if op == "dropchild" {
-                        items.retain(|i| i["id"] != id)
+                        items.retain(|i| i["id"] != id);
                     } else if let Some(item) = items.iter_mut().find(|i| i["id"] == id) {
-                        item["done"] = json!(item["done"] != true)
+                        item["done"] = json!(item["done"] != true);
                     }
                 }
             }
-            "save" if !self.busy => {
-                let mut b = self.draft.clone();
-                let link = self.field(9, cx);
-                let link = link.trim();
-                if !link.is_empty() {
-                    let mut images = rows(&b, "images").to_vec();
-                    if images.len() >= 100
-                        || !url::Url::parse(link).is_ok_and(|u| {
-                            u.scheme() == "https"
-                                && u.username().is_empty()
-                                && u.password().is_none()
-                        })
-                    {
-                        self.message = self
-                            .tr(
-                                "Check image URL or limit",
-                                "Проверь ссылку и число изображений",
-                            )
-                            .into();
-                        cx.notify();
-                        return;
-                    }
-                    images.push(json!({"url":link}));
-                    b["images"] = json!(images);
-                }
-                for (i, k) in [
-                    "title",
-                    "day",
-                    "time",
-                    "description",
-                    "tags",
-                    "url",
-                    "fileUrl",
-                    "offset",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    b[*k] = json!(self.field(i, cx).trim())
-                }
-                let child = self.field(8, cx);
-                if !child.trim().is_empty() {
-                    let mut children = rows(&b, "subtasks").to_vec();
-                    if children.len() >= 100 || child.len() > 1024 {
-                        self.message = self.tr("Subtask limit", "Превышен лимит подзадач").into();
-                        return;
-                    }
-                    children.push(json!({"id":uid(),"title":child.trim(),"done":false}));
-                    b["subtasks"] = json!(children);
-                }
-                if b["day"] != self.draft["day"] {
-                    b["anchorDay"] = V::Null
-                }
-                let d = txt(&b, "day");
-                if txt(&b, "title").is_empty()
-                    || (!txt(&b, "offset").is_empty()
-                        && !matches!(txt(&b, "offset").parse::<u32>(), Ok(0..=5256000)))
-                    || ((!d.is_empty() || b["daily"] == true)
-                        && d.parse::<chrono::NaiveDate>().is_err())
-                    || (!txt(&b, "time").is_empty()
-                        && chrono::NaiveTime::parse_from_str(txt(&b, "time"), "%H:%M").is_err())
-                {
-                    self.message = self
-                        .tr(
-                            "Check title, date and time",
-                            "Проверь название, дату и время",
-                        )
-                        .into()
-                } else {
-                    self.apply(b, false, cx)
-                }
-            }
+            "save" => self.save_detail(cx),
             _ => (),
         }
-        cx.notify()
+        cx.notify();
     }
-    fn button(
+
+    fn btn(
         &self,
         key: &str,
         label: impl Into<SharedString>,
         active: bool,
+        pal: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let k = key.to_string();
@@ -733,113 +1521,917 @@ impl Hina {
             .flex_shrink_0()
             .cursor_pointer()
             .rounded_md()
-            .px_3()
-            .py_2()
+            .px_2p5()
+            .py_1p5()
             .text_sm()
-            .bg(rgb(if active { 0xebe8ff } else { 0xf6f6fb }))
-            .text_color(rgb(if active { PURPLE } else { INK }))
-            .hover(|x| x.bg(rgb(0xe4e1f9)))
+            .bg(rgb(if active { pal.active_bg } else { pal.card_bg }))
+            .text_color(rgb(if active { pal.accent } else { pal.ink }))
+            .hover(move |x| x.bg(rgb(pal.card_hover)))
             .child(label.into())
             .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)))
     }
-}
-impl Render for Hina {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+
+    fn nav_count(&self, view: &str, now: &str, next: &str) -> usize {
+        rows(&self.state, "tasks")
+            .iter()
+            .filter(|t| matches_view(&self.state, t, view, now, next))
+            .count()
+    }
+
+    fn render_sidebar(&self, pal: Palette, now: &str, next: &str, cx: &Context<Self>) -> Div {
         let mut sidebar = column()
-            .w(px(226.))
+            .w(px(244.))
             .h_full()
             .flex_shrink_0()
-            .p_4()
-            .bg(rgb(0xf6f6fb))
+            .p_3()
+            .border_r_1()
+            .border_color(rgb(pal.border))
+            .bg(rgb(pal.sidebar_bg))
             .child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_2xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(PURPLE))
-                    .child("Hina"),
-            )
-            .child(self.button(
-                "find",
-                self.tr("Search", "Поиск"),
-                !self.search.is_empty(),
+                row()
+                    .px_2()
+                    .py_2()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(pal.accent))
+                            .child("Hina"),
+                    )
+                    .child(self.btn("sync", if self.busy { "…" } else { "↻" }, false, pal, cx)),
+            );
+
+        if let Some(search_inp) = &self.search_input {
+            sidebar = sidebar.child(Input::new(search_inp));
+        }
+
+        let mut menu = column()
+            .id("navigation")
+            .flex_1()
+            .overflow_y_scroll()
+            .gap_1();
+        for (k, icon, label_id) in NAV {
+            let cnt = self.nav_count(k, now, next);
+            let title = if cnt > 0 && *k != "completed" {
+                format!("{icon} {}   ({cnt})", self.t(*label_id))
+            } else {
+                format!("{icon} {}", self.t(*label_id))
+            };
+            menu = menu.child(self.btn(
+                &format!("nav:{k}"),
+                title,
+                self.screen == "list" && self.view == *k,
+                pal,
                 cx,
             ));
-        let mut menu = column().id("navigation").flex_1().overflow_y_scroll();
-        for (k, en, ru) in NAV {
-            menu =
-                menu.child(self.button(&format!("nav:{k}"), self.tr(en, ru), self.view == *k, cx))
         }
+
+        // Projects tree (collapsible, hidden inbox/date excluded!)
         menu = menu.child(
             div()
-                .mt_4()
-                .px_3()
+                .mt_3()
+                .px_2()
                 .text_xs()
-                .text_color(rgb(MUTED))
-                .child(self.tr("PROJECTS", "ПРОЕКТЫ")),
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(pal.muted))
+                .child(self.t(10).to_owned()),
         );
-        for p in rows(&self.state, "projects") {
-            if matches!(txt(p, "name"), "date" | "inbox") {
+        let all_projects: Vec<&V> = rows(&self.state, "projects")
+            .iter()
+            .filter(|p| !is_hidden_project(&self.state, p))
+            .collect();
+        let top_projects: Vec<&V> = all_projects
+            .iter()
+            .copied()
+            .filter(|p| !p["parent"].is_string() || p["parent"].as_str().unwrap_or("").is_empty())
+            .collect();
+
+        for p in top_projects {
+            let pid = txt(p, "id");
+            let children: Vec<&V> = all_projects
+                .iter()
+                .copied()
+                .filter(|c| c["parent"] == pid)
+                .collect();
+            let collapsed = self.collapsed_projects.contains(pid);
+            let cnt = self.nav_count(pid, now, next);
+            let mut item_row = row().gap_1();
+            if !children.is_empty() {
+                item_row = item_row.child(self.btn(
+                    &format!("toggle_collapse:{pid}"),
+                    if collapsed { "▸" } else { "▾" },
+                    false,
+                    pal,
+                    cx,
+                ));
+            }
+            let dot = theme::parse_hex_color(txt(p, "color"));
+            let label = if cnt > 0 {
+                format!("{} {} ({cnt})", txt(p, "icon"), txt(p, "name"))
+            } else {
+                format!("{} {}", txt(p, "icon"), txt(p, "name"))
+            };
+            let btn = div().flex_1().child(self.btn(
+                &format!("nav:{pid}"),
+                label,
+                self.screen == "list" && self.view == pid,
+                pal,
+                cx,
+            ));
+            if let Some(c) = dot {
+                item_row = item_row.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(c)));
+            }
+            menu = menu.child(item_row.child(btn));
+            if !collapsed {
+                for ch in children {
+                    let cid = txt(ch, "id");
+                    let ccnt = self.nav_count(cid, now, next);
+                    let clabel = if ccnt > 0 {
+                        format!("    {} {} ({ccnt})", txt(ch, "icon"), txt(ch, "name"))
+                    } else {
+                        format!("    {} {}", txt(ch, "icon"), txt(ch, "name"))
+                    };
+                    menu = menu.child(self.btn(
+                        &format!("nav:{cid}"),
+                        clabel,
+                        self.screen == "list" && self.view == cid,
+                        pal,
+                        cx,
+                    ));
+                }
+            }
+        }
+        menu = menu.child(self.btn("project", self.t(12).to_owned(), false, pal, cx));
+
+        // Tags section
+        let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for task in rows(&self.state, "tasks") {
+            if task["deleted"] == true || task["done"] == true {
                 continue;
             }
-            let id = txt(p, "id");
-            menu = menu.child(self.button(
-                &format!("nav:{id}"),
-                format!(
-                    "{}{} {}",
-                    if p["parent"].is_string() { "    " } else { "" },
-                    txt(p, "icon"),
-                    txt(p, "name")
-                ),
-                self.view == id,
-                cx,
-            ))
+            for tg in task_tags(task) {
+                *tag_counts.entry(tg).or_default() += 1;
+            }
         }
-        sidebar = sidebar
-            .child(menu.child(self.button(
-                "project",
-                self.tr("+  Project", "+  Проект"),
-                false,
-                cx,
-            )))
-            .child(self.button("ics", self.tr("Import ICS", "Импорт ICS"), false, cx))
-            .child(self.button("server", self.tr("Account", "Аккаунт"), false, cx))
-            .child(
-                row()
-                    .child(self.button("lang", self.tr("RU", "EN"), false, cx))
-                    .child(self.button("sync", if self.busy { "…" } else { "↻  Sync" }, false, cx)),
+        if !tag_counts.is_empty() {
+            menu = menu.child(
+                div()
+                    .mt_3()
+                    .px_2()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(pal.muted))
+                    .child(self.t(11).to_owned()),
             );
+            for (tg, cnt) in tag_counts {
+                let key = format!("tag:{tg}");
+                menu = menu.child(self.btn(
+                    &format!("nav:{key}"),
+                    format!("#{tg} ({cnt})"),
+                    self.screen == "list" && self.view == key,
+                    pal,
+                    cx,
+                ));
+            }
+        }
+
+        sidebar.child(menu).child(self.btn(
+            "settings",
+            format!("⚙ {}", self.t(13)),
+            self.screen == "settings",
+            pal,
+            cx,
+        ))
+    }
+
+    fn render_detail_pane(&self, pal: Palette, cx: &Context<Self>) -> Stateful<Div> {
         let mut pane = column()
-            .flex_1()
-            .min_w_0()
+            .id("detail-pane")
+            .w(px(390.))
             .h_full()
-            .p_6()
-            .gap_4()
-            .bg(rgb(0xffffff));
-        if let Some(task) = rows(&self.state, "drafts").first() {
+            .flex_shrink_0()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_3()
+            .border_l_1()
+            .border_color(rgb(pal.border))
+            .bg(rgb(pal.detail_bg));
+
+        pane = pane.child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_base()
+                        .child(self.t(27).to_owned()),
+                )
+                .child(self.btn("close_detail", "×", false, pal, cx)),
+        );
+
+        // Title
+        if let Some(inp) = self.inputs.first() {
+            pane = pane.child(Input::new(inp));
+        }
+
+        // Project picker
+        let mut proj_row = row().flex_wrap().gap_1();
+        for p in rows(&self.state, "projects") {
+            let pid = txt(p, "id");
+            let name = txt(p, "name");
+            let caption = if matches!(name, "date" | "inbox") {
+                self.label(name)
+            } else {
+                format!("{} {name}", txt(p, "icon"))
+            };
+            proj_row = proj_row.child(self.btn(
+                &format!("pick:{pid}"),
+                caption,
+                self.draft["project"] == pid,
+                pal,
+                cx,
+            ));
+        }
+        pane = pane.child(proj_row);
+
+        // Date + Time + Quick dates
+        if self.inputs.len() > 2 {
+            pane = pane
+                .child(
+                    row()
+                        .child(div().flex_1().child(Input::new(&self.inputs[1])))
+                        .child(div().w(px(110.)).child(Input::new(&self.inputs[2]))),
+                )
+                .child(
+                    row()
+                        .gap_1()
+                        .child(self.btn("quick_day:today", self.t(3).to_owned(), false, pal, cx))
+                        .child(self.btn("quick_day:tomorrow", self.t(4).to_owned(), false, pal, cx))
+                        .child(self.btn("quick_day:clear", self.t(32).to_owned(), false, pal, cx)),
+                );
+        }
+
+        // Priority P1-P4 + Task color swatches
+        let mut prios = row().gap_1();
+        for i in 1..=4 {
+            prios = prios.child(self.btn(
+                &format!("priority:{i}"),
+                format!("P{i}"),
+                self.draft["priority"].as_i64().unwrap_or(4) == i,
+                pal,
+                cx,
+            ));
+        }
+        let mut swatches = row().flex_wrap().gap_1();
+        for hex in theme::COLOR_SWATCHES {
+            let active = txt(&self.draft, "color") == *hex;
+            let k = format!("task_color:{hex}");
+            let mut dot = div()
+                .id(SharedString::from(k.clone()))
+                .w(px(20.))
+                .h(px(20.))
+                .rounded_full()
+                .cursor_pointer()
+                .border_2()
+                .border_color(rgb(if active { pal.ink } else { pal.border }))
+                .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
+            if let Some(c) = theme::parse_hex_color(hex) {
+                dot = dot.bg(rgb(c));
+            } else {
+                dot = dot.bg(rgb(pal.card_bg));
+            }
+            swatches = swatches.child(dot);
+        }
+        pane = pane.child(prios).child(swatches);
+
+        // Reminders: Days / Hours / Minutes
+        if self.inputs.len() > 9 {
+            pane = pane
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(pal.muted))
+                        .child(self.t(35).to_owned()),
+                )
+                .child(
+                    row()
+                        .child(div().flex_1().child(Input::new(&self.inputs[7])))
+                        .child(div().flex_1().child(Input::new(&self.inputs[8])))
+                        .child(div().flex_1().child(Input::new(&self.inputs[9]))),
+                );
+        }
+
+        // Full Recurrence editor
+        let active_freq = if self.draft["daily"] == true {
+            self.draft["recurrence"]["freq"]
+                .as_str()
+                .or_else(|| self.draft["repeat"].as_str())
+                .filter(|v| !v.is_empty())
+                .unwrap_or("daily")
+        } else {
+            ""
+        };
+        let mut freqs = row().flex_wrap().gap_1();
+        for (period, lid) in [
+            ("", 40),
+            ("daily", 41),
+            ("weekly", 42),
+            ("monthly", 43),
+            ("yearly", 44),
+        ] {
+            freqs = freqs.child(self.btn(
+                &format!("repeat:{period}"),
+                self.t(lid).to_owned(),
+                active_freq == period,
+                pal,
+                cx,
+            ));
+        }
+        pane = pane
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.t(39).to_owned()),
+            )
+            .child(freqs);
+
+        if !active_freq.is_empty() {
+            let rec_mode = self.draft["recurrence"]["mode"]
+                .as_str()
+                .unwrap_or("scheduled");
             pane = pane.child(
                 row()
-                    .child(div().flex_1().child(format!(
-                        "{} · {}",
-                        self.tr("Conflict, local draft", "Конфликт, локальная версия"),
-                        txt(task, "title")
-                    )))
-                    .child(self.button(
-                        "copy",
-                        self.tr("Save private copy", "Сохранить личную копию"),
-                        true,
+                    .gap_1()
+                    .child(self.btn(
+                        "rec_mode:scheduled",
+                        self.t(45).to_owned(),
+                        rec_mode == "scheduled",
+                        pal,
+                        cx,
+                    ))
+                    .child(self.btn(
+                        "rec_mode:after_completion",
+                        self.t(46).to_owned(),
+                        rec_mode == "after_completion",
+                        pal,
                         cx,
                     )),
             );
+            if active_freq == "weekly" {
+                let selected_wds: Vec<&str> = self.draft["recurrence"]["byWeekday"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(V::as_str).collect())
+                    .unwrap_or_default();
+                let mut wrow = row().flex_wrap().gap_1();
+                for wd in WEEKDAYS {
+                    wrow = wrow.child(self.btn(
+                        &format!("rec_wd:{wd}"),
+                        *wd,
+                        selected_wds.contains(wd),
+                        pal,
+                        cx,
+                    ));
+                }
+                pane = pane.child(wrow);
+            }
+            if active_freq == "monthly" {
+                let mm = self.draft["recurrence"]["monthlyMode"]
+                    .as_str()
+                    .unwrap_or("day_of_month");
+                pane = pane.child(
+                    row()
+                        .gap_1()
+                        .child(self.btn(
+                            "rec_monthly:day_of_month",
+                            self.t(49).to_owned(),
+                            mm == "day_of_month",
+                            pal,
+                            cx,
+                        ))
+                        .child(self.btn(
+                            "rec_monthly:last_day",
+                            self.t(48).to_owned(),
+                            mm == "last_day",
+                            pal,
+                            cx,
+                        )),
+                );
+            }
+            if self.inputs.len() > 15 {
+                pane = pane.child(
+                    row()
+                        .child(div().w(px(80.)).child(Input::new(&self.inputs[13])))
+                        .child(div().flex_1().child(Input::new(&self.inputs[14])))
+                        .child(div().w(px(80.)).child(Input::new(&self.inputs[15]))),
+                );
+            }
+        }
+
+        // Markdown description with Edit / Preview toggle
+        if self.inputs.len() > 3 {
+            pane = pane.child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.t(52).to_owned()),
+                    )
+                    .child(self.btn(
+                        "md_toggle",
+                        if self.md_preview {
+                            self.t(54).to_owned()
+                        } else {
+                            self.t(53).to_owned()
+                        },
+                        self.md_preview,
+                        pal,
+                        cx,
+                    )),
+            );
+            if self.md_preview {
+                let md_text = self.field(3, cx);
+                pane = pane.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(pal.card_bg))
+                        .child(markdown::render_markdown(&md_text, pal)),
+                );
+            } else {
+                pane = pane.child(Input::new(&self.inputs[3]));
+            }
+        }
+
+        // Tags + Web URL (clickable) + File/SMB/NFS link (clickable with path mapping)
+        if self.inputs.len() > 6 {
+            pane = pane
+                .child(Input::new(&self.inputs[4]))
+                .child(
+                    row()
+                        .child(div().flex_1().child(Input::new(&self.inputs[5])))
+                        .child(self.btn("open_url", self.t(60).to_owned(), false, pal, cx)),
+                )
+                .child(
+                    row()
+                        .child(div().flex_1().child(Input::new(&self.inputs[6])))
+                        .child(self.btn("open_file", self.t(60).to_owned(), false, pal, cx)),
+                );
+        }
+
+        // Subtasks
+        pane = pane.child(
+            div()
+                .text_xs()
+                .text_color(rgb(pal.muted))
+                .child(self.t(55).to_owned()),
+        );
+        for item in rows(&self.draft, "subtasks") {
+            let sid = txt(item, "id");
+            let done = item["done"] == true;
+            pane = pane.child(
+                row()
+                    .child(self.btn(
+                        &format!("child:{sid}"),
+                        format!("{} {}", if done { "☑" } else { "☐" }, txt(item, "title")),
+                        done,
+                        pal,
+                        cx,
+                    ))
+                    .child(self.btn(&format!("dropchild:{sid}"), "×", false, pal, cx)),
+            );
+        }
+        if self.inputs.len() > 10 {
+            pane = pane.child(Input::new(&self.inputs[10]));
+        }
+
+        // Images (+ File, Paste from clipboard, HTTPS URL, preview)
+        pane = pane
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.t(61).to_owned()),
+            )
+            .child(
+                row()
+                    .child(self.btn("photos", self.t(62).to_owned(), false, pal, cx))
+                    .child(self.btn("paste_photo", self.t(63).to_owned(), false, pal, cx)),
+            );
+        if self.inputs.len() > 11 {
+            pane = pane.child(Input::new(&self.inputs[11]));
+        }
+        for (n, item) in rows(&self.draft, "images").iter().enumerate() {
+            let mut line = row();
+            if let Some(url) = item["url"].as_str() {
+                line = line.child(div().flex_1().text_xs().child(url.to_owned()));
+            } else {
+                line = line.child(self.btn(
+                    &format!("viewphoto:{n}"),
+                    format!("{} #{}", self.t(53), n + 1),
+                    false,
+                    pal,
+                    cx,
+                ));
+            }
+            pane =
+                pane.child(line.child(self.btn(&format!("removephoto:{n}"), "×", false, pal, cx)));
+        }
+        if let Some(image) = &self.preview {
+            pane = pane.child(
+                img(image.clone())
+                    .w(px(340.))
+                    .h(px(220.))
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+
+        // Comments thread
+        pane = pane.child(
+            div()
+                .text_xs()
+                .text_color(rgb(pal.muted))
+                .child(self.t(65).to_owned()),
+        );
+        for c in rows(&self.draft, "comments") {
+            pane = pane.child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(pal.card_bg))
+                    .gap_0p5()
+                    .child(div().text_xs().text_color(rgb(pal.muted)).child(format!(
+                        "{} · {}",
+                        txt(c, "author"),
+                        txt(c, "created")
+                    )))
+                    .child(div().text_sm().child(txt(c, "text").to_owned())),
+            );
+        }
+        if self.inputs.len() > 12 {
+            pane = pane.child(Input::new(&self.inputs[12]));
+        }
+
+        // Actions
+        let tid = txt(&self.draft, "id").to_owned();
+        let trashed = self.draft["deleted"] == true;
+        pane.child(
+            row()
+                .mt_2()
+                .child(self.btn("save", self.t(67).to_owned(), true, pal, cx))
+                .child(self.btn(
+                    &format!("trash:{tid}"),
+                    if trashed {
+                        self.t(68).to_owned()
+                    } else {
+                        self.t(69).to_owned()
+                    },
+                    false,
+                    pal,
+                    cx,
+                )),
+        )
+    }
+
+    fn render_settings(&self, pal: Palette, cx: &Context<Self>) -> Stateful<Div> {
+        let mut view = column().id("settings").flex_1().overflow_y_scroll().gap_4();
+
+        view = view.child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .child(self.t(13).to_owned()),
+                )
+                .child(self.btn("back", self.t(113).to_owned(), false, pal, cx)),
+        );
+
+        // Appearance & Language
+        view = view
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(self.t(88).to_owned()),
+            )
+            .child(
+                row()
+                    .child(div().w(px(90.)).text_sm().child(self.t(89).to_owned()))
+                    .child(self.btn(
+                        "theme:auto",
+                        self.t(90).to_owned(),
+                        self.local_cfg.theme == "auto",
+                        pal,
+                        cx,
+                    ))
+                    .child(self.btn(
+                        "theme:light",
+                        self.t(91).to_owned(),
+                        self.local_cfg.theme == "light",
+                        pal,
+                        cx,
+                    ))
+                    .child(self.btn(
+                        "theme:dark",
+                        self.t(92).to_owned(),
+                        self.local_cfg.theme == "dark",
+                        pal,
+                        cx,
+                    )),
+            )
+            .child(
+                row()
+                    .child(div().w(px(90.)).text_sm().child(self.t(93).to_owned()))
+                    .child(self.btn(
+                        "lang:auto",
+                        self.t(94).to_owned(),
+                        self.local_cfg.language == "auto",
+                        pal,
+                        cx,
+                    ))
+                    .child(self.btn(
+                        "lang:en",
+                        "English",
+                        self.local_cfg.language == "en",
+                        pal,
+                        cx,
+                    ))
+                    .child(self.btn(
+                        "lang:ru",
+                        "Русский",
+                        self.local_cfg.language == "ru",
+                        pal,
+                        cx,
+                    )),
+            );
+
+        // Account & Server + Domain Change
+        view = view.child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .mt_2()
+                .child(self.t(71).to_owned()),
+        );
+        if self.inputs.len() >= 6 {
+            for idx in 0..6 {
+                view = view.child(Input::new(&self.inputs[idx]));
+            }
+            view = view
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(pal.muted))
+                        .child(format!("2FA Seed (new account): {}", self.seed)),
+                )
+                .child(
+                    row()
+                        .flex_wrap()
+                        .child(self.btn("login", self.t(78).to_owned(), true, pal, cx))
+                        .when(self.session.is_some(), |r| {
+                            r.child(self.btn(
+                                "change_domain",
+                                self.t(79).to_owned(),
+                                false,
+                                pal,
+                                cx,
+                            ))
+                            .child(self.btn(
+                                "logout",
+                                self.t(80).to_owned(),
+                                false,
+                                pal,
+                                cx,
+                            ))
+                        })
+                        .child(self.btn("local", self.t(81).to_owned(), false, pal, cx)),
+                );
+        }
+
+        // Active sessions & recovery codes
+        if self.session.is_some() {
+            view = view.child(div().font_weight(FontWeight::BOLD).mt_2().child(format!(
+                "{} ({}: {})",
+                self.t(82),
+                self.t(119),
+                self.recovery_remaining
+            )));
+            for s in &self.sessions_list {
+                let sid = txt(s, "id");
+                view = view.child(
+                    row()
+                        .justify_between()
+                        .child(div().text_sm().child(format!(
+                            "{} {} · {}",
+                            txt(s, "label"),
+                            if s["current"] == true {
+                                "(current)"
+                            } else {
+                                ""
+                            },
+                            txt(s, "issued")
+                        )))
+                        .child(self.btn(
+                            &format!("revoke_session:{sid}"),
+                            self.t(83).to_owned(),
+                            false,
+                            pal,
+                            cx,
+                        )),
+                );
+            }
+
+            // Integration tokens (n8n / MCP)
+            view = view.child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .mt_2()
+                    .child(self.t(84).to_owned()),
+            );
+            if self.inputs.len() > 6 {
+                view = view.child(Input::new(&self.inputs[6])).child(
+                    row()
+                        .child(self.btn("create_token:api", self.t(86).to_owned(), true, pal, cx))
+                        .child(self.btn("create_token:mcp", self.t(87).to_owned(), false, pal, cx)),
+                );
+            }
+            for g in &self.grants_list {
+                let gid = txt(g, "id");
+                view = view.child(
+                    row()
+                        .justify_between()
+                        .child(div().text_sm().child(format!(
+                            "{} [{}] · {}",
+                            txt(g, "name"),
+                            txt(g, "kind"),
+                            txt(g, "expires")
+                        )))
+                        .child(self.btn(
+                            &format!("revoke_grant:{gid}"),
+                            self.t(83).to_owned(),
+                            false,
+                            pal,
+                            cx,
+                        )),
+                );
+            }
+        }
+
+        // Project bindings & defaults
+        view = view.child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .mt_2()
+                .child(self.t(115).to_owned()),
+        );
+        let cur_inbox = bound(&self.state, "inbox");
+        let cur_date = bound(&self.state, "date");
+        let mut inb_row = row().flex_wrap().child(div().text_xs().child("Inbox →"));
+        let mut dt_row = row().flex_wrap().child(div().text_xs().child("Date →"));
+        for p in rows(&self.state, "projects") {
+            let pid = txt(p, "id");
+            let nm = txt(p, "name");
+            inb_row = inb_row.child(self.btn(
+                &format!("bind_inbox:{pid}"),
+                nm.to_owned(),
+                cur_inbox == pid,
+                pal,
+                cx,
+            ));
+            dt_row = dt_row.child(self.btn(
+                &format!("bind_date:{pid}"),
+                nm.to_owned(),
+                cur_date == pid,
+                pal,
+                cx,
+            ));
+        }
+        view = view.child(inb_row).child(dt_row);
+        if self.inputs.len() > 9 {
+            view = view.child(
+                row()
+                    .child(div().w(px(160.)).child(Input::new(&self.inputs[9])))
+                    .child(self.btn("save_bindings", self.t(117).to_owned(), false, pal, cx)),
+            );
+        }
+
+        // Path prefix mappings (SMB / NFS)
+        view = view.child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .mt_2()
+                .child(self.t(95).to_owned()),
+        );
+        for (idx, m) in self.local_cfg.path_mappings.iter().enumerate() {
+            view = view.child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("{}  →  {}", m.remote, m.local)),
+                    )
+                    .child(self.btn(&format!("del_mapping:{idx}"), "×", false, pal, cx)),
+            );
+        }
+        if self.inputs.len() > 8 {
+            view = view.child(
+                row()
+                    .child(div().flex_1().child(Input::new(&self.inputs[7])))
+                    .child(div().flex_1().child(Input::new(&self.inputs[8])))
+                    .child(self.btn("add_mapping", self.t(98).to_owned(), false, pal, cx)),
+            );
+        }
+
+        // Desktop integration & ICS import
+        view = view
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .mt_2()
+                    .child(self.t(99).to_owned()),
+            )
+            .child(
+                row()
+                    .child(self.btn(
+                        "autostart",
+                        format!("{} {}", if self.autostart { "☑" } else { "☐" }, self.t(100)),
+                        self.autostart,
+                        pal,
+                        cx,
+                    ))
+                    .child(self.btn("ics", self.t(101).to_owned(), false, pal, cx)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.t(118).to_owned()),
+            );
+
+        view
+    }
+}
+
+impl Render for Hina {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal();
+        let now = day(0);
+        let next = day(1);
+        let sidebar = self.render_sidebar(pal, &now, &next, cx);
+
+        let mut center = column()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p_5()
+            .gap_3()
+            .bg(rgb(pal.main_bg));
+
+        if let Some(task) = rows(&self.state, "drafts").first() {
+            center = center.child(
+                row()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(pal.card_bg))
+                    .child(div().flex_1().text_sm().child(format!(
+                        "{} · {}",
+                        self.t(104),
+                        txt(task, "title")
+                    )))
+                    .child(self.btn("copy", self.t(105).to_owned(), true, pal, cx)),
+            );
+        }
+        if !self.info_banner.is_empty() {
+            center = center.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(pal.active_bg))
+                    .text_sm()
+                    .text_color(rgb(pal.accent))
+                    .child(self.info_banner.clone()),
+            );
         }
         if !self.message.is_empty() {
-            pane = pane.child(div().text_color(rgb(0xb53842)).child(self.message.clone()))
+            center = center.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(pal.danger))
+                    .child(self.message.clone()),
+            );
         }
-        if self.screen == "list" {
-            let now = day(0);
-            let next = day(1);
-            let mut tasks: Vec<_> = rows(&self.state, "tasks")
+
+        if self.screen == "settings" {
+            center = center.child(self.render_settings(pal, cx));
+        } else if self.screen == "list" {
+            let sort_mode = self.state["preferences"]["sortMode"]
+                .as_str()
+                .unwrap_or("manual");
+            let mut tasks: Vec<&V> = rows(&self.state, "tasks")
                 .iter()
                 .filter(|t| {
                     if self.search.is_empty() {
@@ -852,50 +2444,106 @@ impl Render for Hina {
                     }
                 })
                 .collect();
-            tasks.sort_by_key(|t| (txt(t, "day"), t["priority"].as_i64().unwrap_or(4)));
+            match sort_mode {
+                "priority" => {
+                    tasks.sort_by_key(|t| (t["priority"].as_i64().unwrap_or(4), txt(t, "day")))
+                }
+                "title" => tasks.sort_by_key(|t| txt(t, "title").to_lowercase()),
+                "date" => {
+                    tasks.sort_by_key(|t| (txt(t, "day"), t["priority"].as_i64().unwrap_or(4)))
+                }
+                _ => tasks.sort_by(|a, b| {
+                    txt(a, "sortOrder")
+                        .cmp(txt(b, "sortOrder"))
+                        .then_with(|| txt(a, "day").cmp(txt(b, "day")))
+                }),
+            }
+
+            let cur_project = rows(&self.state, "projects")
+                .iter()
+                .find(|p| p["id"] == self.view);
             let header = if self.search.is_empty() {
                 self.label(&self.view)
             } else {
-                format!("{}", self.search)
+                format!("🔍 {}", self.search)
             };
-            let mut title = row()
-                .child(
-                    div()
-                        .flex_1()
-                        .font_weight(FontWeight::BOLD)
-                        .text_2xl()
-                        .child(header),
-                )
-                .child(self.button("new", self.tr("+  New task", "+  Задача"), true, cx));
-            if self.view.parse::<uuid::Uuid>().is_ok() {
-                title = title.child(self.button(
-                    "subproject",
-                    self.tr("Subproject", "Подпроект"),
+
+            let mut title_bar = row().flex_wrap().child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::BOLD)
+                    .text_2xl()
+                    .child(header),
+            );
+            if let Some(proj) = cur_project {
+                if proj["shared"] != true {
+                    let showing = proj["showCompleted"] == true;
+                    title_bar = title_bar.child(self.btn(
+                        "toggle_show_completed",
+                        if showing {
+                            self.t(18).to_owned()
+                        } else {
+                            self.t(17).to_owned()
+                        },
+                        showing,
+                        pal,
+                        cx,
+                    ));
+                }
+                title_bar = title_bar
+                    .child(self.btn("edit_project", self.t(21).to_owned(), false, pal, cx))
+                    .child(self.btn("subproject", self.t(19).to_owned(), false, pal, cx));
+                if self.session.is_some() {
+                    title_bar =
+                        title_bar.child(self.btn("share", self.t(20).to_owned(), false, pal, cx));
+                }
+                title_bar = title_bar.child(self.btn(
+                    "delete_project",
+                    self.t(22).to_owned(),
                     false,
+                    pal,
                     cx,
                 ));
-                if self.session.is_some() {
-                    title =
-                        title.child(self.button("share", self.tr("Share", "Поделиться"), false, cx))
+            }
+            let next_sort = match sort_mode {
+                "manual" => ("date", 23),
+                "date" => ("priority", 24),
+                "priority" => ("title", 25),
+                _ => ("manual", 26),
+            };
+            title_bar = title_bar.child(self.btn(
+                &format!("sort:{}", next_sort.0),
+                self.t(next_sort.1).to_owned(),
+                false,
+                pal,
+                cx,
+            ));
+
+            center =
+                center
+                    .child(title_bar)
+                    .child(div().text_xs().text_color(rgb(pal.muted)).child(format!(
+                        "{now}  ·  {}  ·  {} {}",
+                        tasks.len(),
+                        self.t(103),
+                        rows(&self.state, "pending").len()
+                    )));
+
+            // Inline quick task creation bar (Planify style!)
+            if self.view != "completed" && self.view != "trash" {
+                if let Some(qi) = &self.quick_input {
+                    center = center.child(Input::new(qi));
                 }
             }
-            pane = pane
-                .child(title)
-                .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                    "{}    ·    {}    ·    {} {}",
-                    now,
-                    tasks.len(),
-                    self.tr("Pending", "В очереди"),
-                    rows(&self.state, "pending").len()
-                )));
-            let mut list = column().flex_1().id("tasks").overflow_y_scroll();
+
+            let mut list = column().flex_1().id("tasks").overflow_y_scroll().gap_1();
             if tasks.is_empty() {
                 list = list.child(
                     div()
                         .py_8()
-                        .text_color(rgb(MUTED))
-                        .child(self.tr("No tasks here", "Здесь пока нет задач")),
-                )
+                        .text_color(rgb(pal.muted))
+                        .child(self.t(16).to_owned()),
+                );
             }
             let mut group = None;
             for t in tasks {
@@ -905,241 +2553,282 @@ impl Render for Hina {
                 if self.view == "today" && self.search.is_empty() && group != Some(late) {
                     list = list.child(
                         div()
-                            .mt_3()
+                            .mt_2()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(if late { 0xb53842 } else { INK }))
+                            .text_color(rgb(if late { pal.danger } else { pal.ink }))
                             .child(if late {
-                                self.tr("Overdue", "Просроченные")
+                                self.t(15).to_owned()
                             } else {
-                                self.tr("Today", "Сегодня")
+                                self.t(3).to_owned()
                             }),
                     );
-                    group = Some(late)
+                    group = Some(late);
                 }
-                let target = format!("edit:{id}");
-                let subtitle = format!(
-                    "{} {}{}   {}",
-                    txt(t, "day"),
-                    txt(t, "time"),
-                    count(t, &now),
-                    self.label(txt(t, "project"))
-                );
                 let done = t["done"] == true;
                 let by = txt(t, "byName");
-                let subtitle = if done && !by.is_empty() {
-                    format!("{subtitle} · {by}")
-                } else {
-                    subtitle
-                };
+                let prio_col = theme::priority_color(&pal, t["priority"].as_i64().unwrap_or(4));
+                let member_col = rows(&self.state, "projects")
+                    .iter()
+                    .find(|p| p["id"] == t["project"])
+                    .and_then(|p| p["members"].as_array())
+                    .and_then(|ms| ms.iter().find(|m| txt(m, "login") == by))
+                    .and_then(|m| theme::parse_hex_color(txt(m, "color")));
                 let strike = if by.is_empty() {
-                    MUTED
+                    pal.muted
                 } else {
-                    [0x9567b8, 0xbf603f, 0x33766a, 0x4177bc]
-                        [by.bytes().map(usize::from).sum::<usize>() % 4]
+                    member_col.unwrap_or_else(|| {
+                        [0x9567b8, 0xbf603f, 0x33766a, 0x4177bc]
+                            [by.bytes().map(usize::from).sum::<usize>() % 4]
+                    })
                 };
-                let task = column()
+
+                let mut badges = Vec::new();
+                if !txt(t, "day").is_empty() {
+                    badges.push(format!("{}{}", txt(t, "day"), count(t, &now)));
+                }
+                if !txt(t, "time").is_empty() {
+                    badges.push(txt(t, "time").to_owned());
+                }
+                let proj_lbl = self.label(txt(t, "project"));
+                if !proj_lbl.trim().is_empty()
+                    && !matches!(txt(t, "project"), "inbox" | "date")
+                    && txt(t, "project") != self.view
+                {
+                    badges.push(proj_lbl);
+                }
+                for tg in task_tags(t) {
+                    badges.push(format!("#{tg}"));
+                }
+                if !txt(t, "url").is_empty() {
+                    badges.push("🔗".into());
+                }
+                if !txt(t, "fileUrl").is_empty() {
+                    badges.push("📁".into());
+                }
+                if !rows(t, "images").is_empty() {
+                    badges.push(format!("🖼{}", rows(t, "images").len()));
+                }
+                if !rows(t, "subtasks").is_empty() {
+                    let done_subs = rows(t, "subtasks")
+                        .iter()
+                        .filter(|s| s["done"] == true)
+                        .count();
+                    badges.push(format!("☑{done_subs}/{}", rows(t, "subtasks").len()));
+                }
+                if !rows(t, "comments").is_empty() {
+                    badges.push(format!("💬{}", rows(t, "comments").len()));
+                }
+
+                let target = format!("edit:{id}");
+                let is_selected = self.selected_task_id.as_deref() == Some(id);
+                let check_key = format!("check:{id}");
+                let check_btn = div()
+                    .id(SharedString::from(check_key.clone()))
+                    .w(px(24.))
+                    .h(px(24.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(if done { strike } else { prio_col }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(if done { strike } else { prio_col }))
+                    .child(if done { "✓" } else { "" })
+                    .on_click(cx.listener(move |h, _, w, cx| h.act(&check_key, w, cx)));
+
+                let mut title_line = row().gap_2();
+                if let Some(tc) = theme::parse_hex_color(txt(t, "color")) {
+                    title_line =
+                        title_line.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(tc)));
+                }
+                title_line = title_line.child(
+                    div()
+                        .when(done, |x| x.line_through().text_color(rgb(strike)))
+                        .child(txt(t, "title").to_owned()),
+                );
+                if done && !by.is_empty() {
+                    title_line = title_line.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(rgb(strike))
+                            .text_color(rgb(0xffffff))
+                            .text_xs()
+                            .child(initials(by)),
+                    );
+                }
+
+                let task_body = column()
                     .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
                     .id(SharedString::from(target.clone()))
                     .cursor_pointer()
-                    .child(
-                        div()
-                            .when(done, |x| x.line_through().text_color(rgb(strike)))
-                            .child(txt(t, "title").to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(if late { 0xb53842 } else { MUTED }))
-                            .child(subtitle),
-                    )
+                    .child(title_line)
+                    .when(!badges.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(if late { pal.danger } else { pal.muted }))
+                                .child(badges.join("  ·  ")),
+                        )
+                    })
                     .on_click(cx.listener(move |h, _, w, cx| h.act(&target, w, cx)));
-                list = list.child(
-                    row()
-                        .border_b_1()
-                        .border_color(rgb(0xeeeef4))
-                        .py_2()
-                        .child(self.button(
-                            &format!("check:{id}"),
-                            if done { "✓" } else { "○" },
-                            done,
-                            cx,
-                        ))
-                        .child(task)
-                        .child(self.button(
-                            &format!("trash:{id}"),
-                            if t["deleted"] == true { "↶" } else { "×" },
-                            false,
-                            cx,
-                        )),
-                );
+
+                let mut row_el = row()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(if is_selected {
+                        pal.active_bg
+                    } else {
+                        pal.main_bg
+                    }))
+                    .border_b_1()
+                    .border_color(rgb(pal.border))
+                    .child(check_btn)
+                    .child(task_body);
+
+                if sort_mode == "manual" {
+                    row_el = row_el
+                        .child(self.btn(&format!("move_up:{id}"), "↑", false, pal, cx))
+                        .child(self.btn(&format!("move_down:{id}"), "↓", false, pal, cx));
+                }
+                list = list.child(row_el);
             }
-            pane = pane.child(list)
+            center = center.child(list);
         } else {
+            // Modal screens: project / edit_project / subproject / share / preview
             let mut form = column()
-                .id("form")
+                .id("modal-form")
                 .overflow_y_scroll()
                 .flex_1()
                 .gap_3()
-                .child(row().child(self.button("back", self.tr("‹  Back", "‹  Назад"), false, cx)));
+                .child(row().child(self.btn("back", self.t(113).to_owned(), false, pal, cx)));
             for f in &self.inputs {
-                form = form.child(Input::new(f))
+                form = form.child(Input::new(f));
             }
             let submit = match self.screen.as_str() {
                 "preview" => {
-                    form = form
-                        .child(format!(
-                            "ICS · {}   {} {}",
-                            rows(&self.draft, "tasks").len(),
-                            self.tr("Skipped", "Пропущено"),
-                            self.draft["skipped"]
-                        ))
-                        .child(self.tr(
-                            "Time and alarms will not be imported. Existing UIDs are skipped.",
-                            "Время и напоминания не переносятся. Повторные UID пропускаются.",
+                    form = form.child(format!(
+                        "ICS · {} tasks (skipped: {})",
+                        rows(&self.draft, "tasks").len(),
+                        self.draft["skipped"]
+                    ));
+                    for task in rows(&self.draft, "tasks").iter().take(15) {
+                        form = form.child(format!(
+                            "{} {}  {}",
+                            txt(task, "day"),
+                            txt(task, "time"),
+                            txt(task, "title")
                         ));
-                    for task in rows(&self.draft, "tasks").iter().take(12) {
-                        form = form.child(format!("{}    {}", txt(task, "day"), txt(task, "title")))
                     }
                     "import"
                 }
-                "connect" => {
-                    form = form
-                        .child(div().text_sm().child(self.tr(
-                            "Only when registering, add this key to your authenticator",
-                            "Только при регистрации добавь этот ключ в приложение 2FA",
-                        )))
-                        .child(self.seed.clone())
-                        .child(self.button(
-                            "local",
-                            self.tr("Local profile", "Локальный профиль"),
-                            false,
-                            cx,
-                        ));
-                    "login"
-                }
-                "edit" => {
-                    let mut choices = row().flex_wrap();
-                    for p in rows(&self.state, "projects") {
-                        let id = txt(p, "id");
-                        let name = txt(p, "name");
-                        choices = choices.child(self.button(
-                            &format!("pick:{id}"),
-                            if matches!(name, "date" | "inbox") {
-                                self.label(name)
-                            } else {
-                                name.to_string()
-                            },
-                            self.draft["project"] == id,
-                            cx,
-                        ))
-                    }
-                    let mut options = row();
-                    for i in 1..=4 {
-                        options = options.child(self.button(
-                            &format!("priority:{i}"),
-                            format!("P{i}"),
-                            self.draft["priority"] == i,
-                            cx,
-                        ))
-                    }
-                    let mut periods = row().flex_wrap();
-                    let active = if self.draft["daily"] == true {
-                        self.draft["repeat"]
-                            .as_str()
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or("daily")
-                    } else {
-                        ""
-                    };
-                    for (period, en, ru) in [
-                        ("", "Once", "Один раз"),
-                        ("daily", "Daily", "Ежедневно"),
-                        ("weekly", "Weekly", "Еженедельно"),
-                        ("monthly", "Monthly", "Ежемесячно"),
-                        ("yearly", "Yearly", "Ежегодно"),
-                    ] {
-                        periods = periods.child(self.button(
-                            &format!("repeat:{period}"),
-                            self.tr(en, ru),
-                            active == period,
-                            cx,
-                        ));
-                    }
-                    form = form.child(choices).child(options).child(periods);
-                    form = form.child(self.button(
-                        "photos",
-                        self.tr("+ Photos", "+ Изображения"),
-                        false,
-                        cx,
-                    ));
-                    for (n, item) in rows(&self.draft, "images").iter().enumerate() {
-                        let mut line = row();
-                        if let Some(url) = item["url"].as_str() {
-                            line = line.child(url.to_owned());
-                        } else {
-                            line = line.child(self.button(
-                                &format!("viewphoto:{n}"),
-                                format!("{} {}", self.tr("Preview", "Просмотр"), n + 1),
-                                false,
-                                cx,
-                            ));
-                        }
-                        form = form.child(line.child(self.button(
-                            &format!("removephoto:{n}"),
-                            "×",
-                            false,
-                            cx,
-                        )));
-                    }
-                    if let Some(image) = &self.preview {
-                        form = form.child(
-                            img(image.clone())
-                                .w(px(440.))
-                                .h(px(290.))
-                                .object_fit(ObjectFit::Contain),
-                        );
-                    }
-                    for item in rows(&self.draft, "subtasks") {
-                        let id = txt(item, "id");
-                        form = form.child(
-                            row()
-                                .child(self.button(
-                                    &format!("child:{id}"),
-                                    txt(item, "title").to_owned(),
-                                    item["done"] == true,
-                                    cx,
-                                ))
-                                .child(self.button(&format!("dropchild:{id}"), "×", false, cx)),
-                        );
-                    }
-                    "save"
-                }
                 "share" => "invite",
-                "search" => "filter",
-                _ => "create",
+                _ => {
+                    // Project / Subproject / Edit project with full Unicode Emoji Picker & color swatches
+                    let cur_icon = txt(&self.draft, "icon");
+                    form = form.child(
+                        row()
+                            .child(
+                                div().text_2xl().child(
+                                    if cur_icon.is_empty() {
+                                        "📂"
+                                    } else {
+                                        cur_icon
+                                    }
+                                    .to_owned(),
+                                ),
+                            )
+                            .child(self.btn("emoji_search", self.t(1).to_owned(), false, pal, cx)),
+                    );
+                    let mut group_row = row().flex_wrap().gap_1();
+                    for (idx, (_, icon, _)) in emoji::GROUPS.iter().enumerate() {
+                        group_row = group_row.child(self.btn(
+                            &format!("emoji_group:{idx}"),
+                            *icon,
+                            self.emoji_query.is_empty() && self.emoji_group == idx,
+                            pal,
+                            cx,
+                        ));
+                    }
+                    let mut emoji_grid = row().flex_wrap().gap_1();
+                    for em in emoji::list_emojis(self.emoji_group, &self.emoji_query, 64) {
+                        emoji_grid = emoji_grid.child(self.btn(
+                            &format!("pick_emoji:{em}"),
+                            em,
+                            cur_icon == em,
+                            pal,
+                            cx,
+                        ));
+                    }
+                    let mut swatches = row().flex_wrap().gap_1();
+                    for hex in theme::COLOR_SWATCHES {
+                        let active = txt(&self.draft, "color") == *hex;
+                        let k = format!("proj_color:{hex}");
+                        let mut dot = div()
+                            .id(SharedString::from(k.clone()))
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .border_2()
+                            .border_color(rgb(if active { pal.ink } else { pal.border }))
+                            .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
+                        if let Some(c) = theme::parse_hex_color(hex) {
+                            dot = dot.bg(rgb(c));
+                        } else {
+                            dot = dot.bg(rgb(pal.card_bg));
+                        }
+                        swatches = swatches.child(dot);
+                    }
+                    form = form.child(swatches).child(group_row).child(emoji_grid);
+                    "create_project"
+                }
             };
-            pane =
-                pane.child(form.child(self.button(submit, self.tr("Confirm", "Готово"), true, cx)))
+            center =
+                center.child(form.child(self.btn(submit, self.t(112).to_owned(), true, pal, cx)));
         }
-        row()
+
+        let mut layout = row()
             .size_full()
             .gap_0()
-            .text_color(rgb(INK))
+            .text_color(rgb(pal.ink))
+            .bg(rgb(pal.main_bg))
             .child(sidebar)
-            .child(pane)
+            .child(center);
+
+        if self.screen == "list" && self.selected_task_id.is_some() {
+            layout = layout.child(self.render_detail_pane(pal, cx));
+        }
+        layout
     }
 }
+
 fn main() {
-    Application::new().run(|cx| {
+    let quick_add = std::env::args().any(|a| a == "--quick-add");
+    Application::new().run(move |cx| {
         gpui_component::init(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
-                cx.quit()
+                cx.quit();
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(970.), px(720.)), cx);
+        let cfg = Store::open().load_local_settings();
+        let bounds = Bounds::centered(
+            None,
+            size(
+                px(cfg.window_width.clamp(760., 2400.)),
+                px(cfg.window_height.clamp(520., 1600.)),
+            ),
+            cx,
+        );
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1149,12 +2838,12 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |win, cx| {
-                let view = cx.new(Hina::new);
+            move |win, cx| {
+                let view = cx.new(|cx| Hina::new(quick_add, win, cx));
                 cx.new(|cx| Root::new(view, win, cx))
             },
         )
         .unwrap();
-        cx.activate(true)
-    })
+        cx.activate(true);
+    });
 }

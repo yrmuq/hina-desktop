@@ -1,6 +1,12 @@
-- src/main.rs builds the GPUI window and input forms. Network requests run on the background executor.
-- src/store.rs owns SQLite profile snapshots, pending edits, date filters and the HTTPS adapter.
-- src/ics.rs parses bounded VTODO input for preview and adds nonduplicate entries to a profile.
-- src/vault.rs encrypts and migrates profile bodies. src/notifications.rs dispatches desktop reminders and completion events while the window is open.
-- src/repeats.rs calculates missed occurrences and advances date-only series.
-- src/photos.rs validates images, encrypts the local queue and records upload IDs for retry. Previews never fetch arbitrary URLs.
+- `src/main.rs` builds the Planify-style 3-pane GPUI application (sidebar, inline quick capture, virtualized task list, side detail pane, project modal with Unicode emoji picker, and settings screen).
+- `src/store.rs` owns encrypted SQLite profile snapshots, local UI settings, synced preferences, domain-change identity verification, pending edit queues, delta sync reconciliation, and Secret Service integration.
+- `src/i18n.rs` loads `languages/English.ini` and `languages/Russian.ini` with BOM tolerance, path-traversal safety, English fallback, and Auto/manual language selection.
+- `src/theme.rs` provides Light, Dark, and System/Auto palettes, priority colors, and hex color swatches.
+- `src/emoji.rs` exposes the full Renovate-tracked `emojis` Unicode catalog with categories and search.
+- `src/markdown.rs` renders Markdown task descriptions (headings, lists, checklists, quotes, inline bold/code).
+- `src/links.rs` resolves SMB/NFS/local path prefix mappings and opens URLs/resources safely via `xdg-open`.
+- `src/desktop_env.rs` manages XDG login autostart entries and Wayland/X11 clipboard image reading.
+- `src/repeats.rs` implements scheduled and after-completion recurrence matching `docs/examples.json`.
+- `src/ics.rs` parses VTODO items including due time, priority, tags, RRULE, and VALARM triggers.
+- `src/photos.rs` validates, encrypts, stages (file & clipboard), uploads, and previews image attachments.
+- `src/vault.rs` encrypts and migrates local SQLite profile payloads; `src/notifications.rs` dispatches desktop reminders and shared project activity notifications.

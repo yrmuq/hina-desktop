@@ -4,14 +4,26 @@ binary=$(realpath "$1")
 tool=$(realpath "$2")
 runtime=$(realpath "$3")
 dest=$(realpath -m "$4")
+root=$(realpath "$(dirname "$0")/..")
 cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/Hina.AppDir/usr/bin"
-install -m755 "$binary" "$work/Hina.AppDir/usr/bin/hina-desktop"
-cp hina.desktop hina.svg "$work/Hina.AppDir"
-rsvg-convert -w 256 -h 256 hina.svg -o "$work/Hina.AppDir/hina.png"
-chmod -R a+rX "$work/Hina.AppDir"
-ln -s usr/bin/hina-desktop "$work/Hina.AppDir/AppRun"
+appdir="$work/Hina.AppDir"
+mkdir -p "$appdir/usr/bin" "$appdir/usr/share/hina/languages" "$appdir/usr/share/doc/hina"
+install -m755 "$binary" "$appdir/usr/bin/hina-desktop"
+install -m644 "$root/languages/English.ini" "$appdir/usr/share/hina/languages/English.ini"
+install -m644 "$root/languages/Russian.ini" "$appdir/usr/share/hina/languages/Russian.ini"
+install -m644 "$root/LICENSE" "$appdir/usr/share/doc/hina/LICENSE"
+cp hina.desktop hina.svg "$appdir"
+rsvg-convert -w 256 -h 256 hina.svg -o "$appdir/hina.png"
+chmod -R a+rX "$appdir"
+ln -s usr/bin/hina-desktop "$appdir/AppRun"
+
+# Verify no host-coupled libraries were accidentally bundled per AppImage excludelist.
+if find "$appdir/usr/lib" -maxdepth 2 -type f 2>/dev/null | grep -E '/(libc|libm|libpthread|libdl|libGL|libEGL|libvulkan|libdrm|libgbm|libwayland-|libX11|libxcb\.so|libfontconfig)\.so'; then
+    echo "Refusing to bundle host-coupled libraries inside AppDir" >&2
+    exit 1
+fi
+
 cd "$work"
 ARCH=x86_64 "$tool" --appimage-extract-and-run --runtime-file "$runtime" Hina.AppDir "$dest"

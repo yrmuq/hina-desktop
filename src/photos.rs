@@ -15,8 +15,9 @@ use uuid::Uuid;
 
 const MAX: usize = 8 * 1024 * 1024;
 type Result<T> = std::result::Result<T, String>;
+
 fn invalid() -> String {
-    "JPEG / PNG / WebP · 8 MiB · 16 MP".into()
+    "HINA-DESK05 JPEG / PNG / WebP · 8 MiB · 16 MP".into()
 }
 fn uuid(id: &str) -> Result<Uuid> {
     id.parse().map_err(|_| invalid())
@@ -51,7 +52,7 @@ fn agent(s: &Session) -> Result<ureq::Agent> {
             && u.query().is_none()
             && u.fragment().is_none()
     }) {
-        return Err("HTTPS".into());
+        return Err("HINA-DESK05 HTTPS required".into());
     }
     Ok(ureq::Agent::config_builder()
         .max_redirects(0)
@@ -67,9 +68,18 @@ fn save(path: PathBuf, key: &Vault, aad: &str, data: &[u8]) -> Result<()> {
         .and_then(|_| fs::rename(temp, path))
         .map_err(|_| invalid())
 }
+
 #[derive(Clone)]
 pub struct Photos(pub Arc<Vault>, pub PathBuf);
 impl Photos {
+    pub fn stage_bytes(&self, profile: &str, bytes: &[u8]) -> Result<V> {
+        fs::create_dir_all(&self.1).map_err(|_| invalid())?;
+        decode(bytes)?;
+        let id = uid();
+        save(self.1.join(&id), &self.0, &format!("{profile}|{id}"), bytes)?;
+        Ok(json!({"staged": id}))
+    }
+
     pub fn stage(&self, profile: &str, paths: Vec<PathBuf>, space: usize) -> Result<Vec<V>> {
         if paths.len() > space {
             return Err(invalid());
@@ -86,18 +96,11 @@ impl Photos {
                 .take(MAX as u64 + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|_| invalid())?;
-            decode(&bytes)?;
-            let id = uid();
-            save(
-                self.1.join(&id),
-                &self.0,
-                &format!("{profile}|{id}"),
-                &bytes,
-            )?;
-            out.push(json!({"staged":id}));
+            out.push(self.stage_bytes(profile, &bytes)?);
         }
         Ok(out)
     }
+
     fn original(&self, profile: &str, id: &str) -> Result<Vec<u8>> {
         let id = uuid(id)?;
         let data = fs::read(self.1.join(id.to_string())).map_err(|_| invalid())?;
@@ -105,6 +108,7 @@ impl Photos {
             .decrypt(&format!("{profile}|{id}"), &data)
             .ok_or_else(invalid)
     }
+
     pub fn prepare(&self, s: &Session, profile: &str, edit: &V) -> Result<V> {
         let mut edit = edit.clone();
         for k in ["base", "body"] {
@@ -145,25 +149,28 @@ impl Photos {
                     save(map, &self.0, &aad, upload.to_string().as_bytes())?;
                     upload
                 };
-                *entry = json!({"uploadId":upload.to_string()});
+                *entry = json!({"uploadId": upload.to_string()});
             }
         }
         Ok(edit)
     }
+
     pub fn preview(
         &self,
         s: Option<&Session>,
         profile: &str,
         item: &V,
+        thumb: bool,
     ) -> Result<Arc<gpui::Image>> {
         let bytes = if let Some(id) = item["staged"].as_str() {
             self.original(profile, id)?
         } else {
             let s = s.ok_or_else(invalid)?;
             let id = uuid(txt(item, "uploadId"))?;
+            let suffix = if thumb { "?thumb=1" } else { "" };
             let mut r = agent(s)?
                 .get(format!(
-                    "{}/api/v1/images/{id}",
+                    "{}/api/v1/images/{id}{suffix}",
                     s.host.trim_end_matches('/')
                 ))
                 .header("authorization", format!("Bearer {}", s.token))
@@ -189,6 +196,7 @@ impl Photos {
         )))
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,11 +210,11 @@ mod tests {
         let path = folder.join("one.png");
         image::DynamicImage::new_rgb8(5, 5).save(&path).unwrap();
         let result = photos.stage("A", vec![path], 100).unwrap();
-        assert!(photos.preview(None, "A", &result[0]).is_ok());
-        assert!(photos.preview(None, "B", &result[0]).is_err());
+        assert!(photos.preview(None, "A", &result[0], false).is_ok());
+        assert!(photos.preview(None, "B", &result[0], false).is_err());
         assert!(
             photos
-                .preview(None, "A", &json!({"staged":"../file"}))
+                .preview(None, "A", &json!({"staged": "../file"}), false)
                 .is_err()
         );
         assert!(decode(b"not an image").is_err());

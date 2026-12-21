@@ -1,13 +1,16 @@
-use crate::{repeats, vault::Vault};
+use crate::{links::PathMapping, repeats, vault::Vault};
 use chrono::{Datelike, Days, Local, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value as V, json};
+use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::time::Duration;
 use uuid::Uuid;
+
 pub fn uid() -> String {
     Uuid::new_v4().to_string()
 }
+
 pub fn seed() -> String {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")
@@ -19,56 +22,161 @@ pub fn seed() -> String {
         .map(|n| b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(n % 32) as usize] as char)
         .collect()
 }
+
+pub fn random_hex(n: usize) -> String {
+    let mut bytes = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut bytes)
+        .unwrap();
+    hex::encode(bytes)
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut o_key_pad = [0x5cu8; 64];
+    let mut i_key_pad = [0x36u8; 64];
+    for i in 0..64 {
+        o_key_pad[i] ^= key_block[i];
+        i_key_pad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(i_key_pad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(o_key_pad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
 pub fn day(offset: u64) -> String {
     (Local::now().date_naive() + Days::new(offset)).to_string()
 }
+
 pub fn txt<'a>(v: &'a V, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
+
 pub fn rows<'a>(v: &'a V, k: &str) -> &'a [V] {
     v[k].as_array().map(Vec::as_slice).unwrap_or_default()
 }
-pub fn empty() -> V {
-    json!({"id":"local","projects":[{"id":"inbox","name":"inbox"},{"id":"date","name":"date"}],"tasks":[],"pending":[],"create":[]})
+
+pub fn task_tags(t: &V) -> Vec<String> {
+    if let Some(arr) = t["tags"].as_array() {
+        arr.iter()
+            .filter_map(|x| x.as_str())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if let Some(s) = t["tags"].as_str() {
+        s.split([',', ';'])
+            .map(|x| x.trim().trim_start_matches('#').to_owned())
+            .filter(|x| !x.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    }
 }
+
+pub fn empty() -> V {
+    json!({
+        "id": "local",
+        "projects": [
+            {"id": "inbox", "name": "inbox", "icon": "", "sortOrder": "a"},
+            {"id": "date", "name": "date", "icon": "", "sortOrder": "b"}
+        ],
+        "tasks": [],
+        "pending": [],
+        "create": [],
+        "preferences": {
+            "inboxProject": "inbox",
+            "dateProject": "date",
+            "defaultReminderTime": "09:00",
+            "sortMode": "manual"
+        }
+    })
+}
+
 pub fn bound(s: &V, name: &str) -> String {
+    let pref_key = if name == "inbox" {
+        "inboxProject"
+    } else {
+        "dateProject"
+    };
+    if let Some(id) = s["preferences"][pref_key]
+        .as_str()
+        .filter(|id| !id.is_empty() && rows(s, "projects").iter().any(|p| p["id"] == *id))
+    {
+        return id.to_owned();
+    }
     rows(s, "projects")
         .iter()
         .find(|p| p["name"] == name)
         .map(|p| txt(p, "id").to_owned())
         .unwrap_or_default()
 }
+
+pub fn is_hidden_project(s: &V, p: &V) -> bool {
+    let id = txt(p, "id");
+    let name = txt(p, "name");
+    matches!(name, "inbox" | "date") || id == bound(s, "inbox") || id == bound(s, "date")
+}
+
 pub fn route(s: &V, b: &mut V) {
-    if txt(b, "day").is_empty() && b["project"] == bound(s, "date") {
-        b["project"] = json!(bound(s, "inbox"))
+    let inbox_id = bound(s, "inbox");
+    let date_id = bound(s, "date");
+    if txt(b, "day").is_empty() && b["project"] == date_id {
+        b["project"] = json!(inbox_id);
     }
-    if !txt(b, "day").is_empty() && b["project"] == bound(s, "inbox") {
-        b["project"] = json!(bound(s, "date"))
+    if !txt(b, "day").is_empty() && b["project"] == inbox_id {
+        b["project"] = json!(date_id);
     }
 }
+
 pub fn matches_view(s: &V, t: &V, view: &str, now: &str, next: &str) -> bool {
     if t["deleted"] == true {
         return view == "trash";
     }
+    if let Some(tag) = view.strip_prefix("tag:") {
+        if t["done"] == true {
+            return false;
+        }
+        return task_tags(t).iter().any(|x| x.eq_ignore_ascii_case(tag));
+    }
     if t["done"] == true {
-        return view == "completed"
-            || (t["daily"] != true
-                && t["project"] == view
-                && rows(s, "projects")
-                    .iter()
-                    .any(|p| p["id"] == view && p["shared"] == true));
+        if view == "completed" {
+            return true;
+        }
+        if t["daily"] == true {
+            // User rule 5C: completed recurring tasks go straight to Completed.
+            return false;
+        }
+        if t["project"] == view {
+            return rows(s, "projects")
+                .iter()
+                .any(|p| p["id"] == view && (p["shared"] == true || p["showCompleted"] == true));
+        }
+        return false;
     }
     let due = txt(t, "day");
     match view {
         "inbox" => t["project"] == bound(s, "inbox"),
         "today" => !due.is_empty() && due <= now,
         "tomorrow" => due == next,
-        "next" => due >= next,
+        "next" => !due.is_empty() && due >= next,
         "recurring" => t["daily"] == true,
         "completed" | "trash" => false,
         _ => t["project"] == view,
     }
 }
+
 pub fn count(t: &V, today: &str) -> String {
     if t["daily"] == true && t["done"] != true {
         if let (Ok(d), Ok(n)) = (
@@ -82,10 +190,11 @@ pub fn count(t: &V, today: &str) -> String {
     }
     String::new()
 }
+
 pub fn apply(s: &mut V, mut b: V, project: bool) {
     let k = if project { "projects" } else { "tasks" };
     if !project {
-        route(s, &mut b)
+        route(s, &mut b);
     }
     let local = s["id"] == "local";
     let list = s[k].as_array_mut().unwrap();
@@ -100,35 +209,77 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
         && before.as_ref().is_some_and(|t| t["done"] != true)
     {
         if let Ok(date) = txt(&b, "day").parse::<NaiveDate>() {
-            let mut next = b.clone();
-            next["id"] = json!(uid());
-            next["anchorDay"] = json!(b["anchorDay"].as_u64().unwrap_or(date.day() as u64));
-            next["day"] = json!(
-                repeats::next(&b, Local::now().date_naive())
-                    .unwrap_or(date)
-                    .to_string()
-            );
-            if let Some(items) = next.get_mut("subtasks").and_then(V::as_array_mut) {
-                for item in items {
-                    item["done"] = json!(false)
+            if let Some(next_date) = repeats::next_after_completion(&b, Local::now().date_naive()) {
+                let mut next = b.clone();
+                next["id"] = json!(uid());
+                next["anchorDay"] = json!(b["anchorDay"].as_u64().unwrap_or(date.day() as u64));
+                next["day"] = json!(next_date.to_string());
+                if let Some(rec) = next.get_mut("recurrence").and_then(V::as_object_mut) {
+                    let prev = rec.get("completedCount").and_then(V::as_u64).unwrap_or(0);
+                    rec.insert("completedCount".into(), json!(prev + 1));
                 }
+                let prev = next["completedCount"].as_u64().unwrap_or(0);
+                next["completedCount"] = json!(prev + 1);
+                next.as_object_mut().unwrap().remove("comments");
+                if let Some(items) = next.get_mut("subtasks").and_then(V::as_array_mut) {
+                    for item in items {
+                        item["done"] = json!(false);
+                    }
+                }
+                next["done"] = json!(false);
+                list.push(next);
             }
-            next["done"] = json!(false);
-            list.push(next);
         }
     }
     list.insert(0, b.clone());
     if s["id"] != "local" {
         if project {
-            s["create"].as_array_mut().unwrap().push(b)
+            s["create"].as_array_mut().unwrap().push(b);
         } else {
             s["pending"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"base":before,"body":b,"mutation":uid()}))
+                .push(json!({"base": before, "body": b, "mutation": uid()}));
         }
     }
 }
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LocalSettings {
+    #[serde(default = "def_auto")]
+    pub theme: String,
+    #[serde(default = "def_auto")]
+    pub language: String,
+    #[serde(default)]
+    pub path_mappings: Vec<PathMapping>,
+    #[serde(default = "def_width")]
+    pub window_width: f32,
+    #[serde(default = "def_height")]
+    pub window_height: f32,
+}
+
+fn def_auto() -> String {
+    "auto".into()
+}
+fn def_width() -> f32 {
+    1180.0
+}
+fn def_height() -> f32 {
+    760.0
+}
+
+impl Default for LocalSettings {
+    fn default() -> Self {
+        Self {
+            theme: def_auto(),
+            language: def_auto(),
+            path_mappings: Vec::new(),
+            window_width: def_width(),
+            window_height: def_height(),
+        }
+    }
+}
+
 pub struct Store(Connection, pub crate::photos::Photos);
 impl Store {
     pub fn open() -> Self {
@@ -140,7 +291,8 @@ impl Store {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let db = Connection::open(path.join("tasks.sqlite")).unwrap();
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,body TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY, body BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS local_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
         .unwrap();
         let config = std::env::var("XDG_CONFIG_HOME")
@@ -151,6 +303,28 @@ impl Store {
             crate::photos::Photos(std::sync::Arc::new(vault), path.join("pictures")),
         )
     }
+
+    pub fn load_local_settings(&self) -> LocalSettings {
+        self.0
+            .query_row("SELECT value FROM local_settings WHERE key='ui'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_local_settings(&self, cfg: &LocalSettings) {
+        if let Ok(raw) = serde_json::to_string(cfg) {
+            let _ = self.0.execute(
+                "INSERT OR REPLACE INTO local_settings VALUES('ui', ?1)",
+                params![raw],
+            );
+        }
+    }
+
     pub fn load(&self, id: &str) -> V {
         self.0
             .query_row("SELECT body FROM profiles WHERE id=?1", [id], |r| {
@@ -164,18 +338,19 @@ impl Store {
                         .1
                         .0
                         .decrypt(id, &x)
-                        .expect("Cannot decrypt Hina profile"),
+                        .expect("HINA-DESK01 Cannot decrypt Hina profile"),
                 )
-                .expect("Invalid stored profile")
+                .expect("HINA-DESK01 Invalid stored profile")
             })
             .unwrap_or_else(|| {
                 if id == "local" {
                     empty()
                 } else {
-                    json!({"id":id,"projects":[],"tasks":[],"pending":[],"create":[]})
+                    json!({"id": id, "projects": [], "tasks": [], "pending": [], "create": []})
                 }
             })
     }
+
     pub fn save(&self, s: &V) -> bool {
         self.0
             .execute(
@@ -187,62 +362,154 @@ impl Store {
             )
             .is_ok()
     }
+
+    pub fn select(&self, id: &str) -> bool {
+        self.save(&json!({"id": "active", "selected": id}))
+    }
+
+    pub fn selected(&self) -> V {
+        let index = self.load("active");
+        self.load(index["selected"].as_str().unwrap_or("local"))
+    }
 }
+
 #[derive(Clone)]
 pub struct Session {
     pub host: String,
+    pub server_id: String,
+    pub family: String,
+    pub proof_key: String,
     pub token: String,
     pub refresh: String,
     pub renew_at: i64,
 }
+
 impl Session {
     pub fn credentials(&mut self, data: &V) -> Result<(), String> {
         if txt(data, "token").len() != 64 || txt(data, "refresh").len() != 64 {
-            return Err("Invalid session".into());
+            return Err("HINA-DESK04 Invalid session".into());
         }
         self.token = txt(data, "token").to_owned();
         self.refresh = txt(data, "refresh").to_owned();
+        if !txt(data, "serverId").is_empty() {
+            self.server_id = txt(data, "serverId").to_owned();
+        }
+        if !txt(data, "family").is_empty() {
+            self.family = txt(data, "family").to_owned();
+        }
+        if !txt(data, "serverProofKey").is_empty() {
+            self.proof_key = txt(data, "serverProofKey").to_owned();
+        }
         self.renew_at = chrono::Utc::now().timestamp() + 720;
         Ok(())
     }
+
     pub fn renew(&mut self, id: &str) -> Result<(), String> {
         if (1..=720).contains(&(self.renew_at - chrono::Utc::now().timestamp())) {
             return Ok(());
         }
-        let data = self.call("refresh", &json!({"refresh":self.refresh}))?;
+        let data = self.call("refresh", &json!({"refresh": self.refresh}))?;
         if id.split_once('|').map(|x| x.1) != data["id"].as_str() {
-            return Err("Wrong account".into());
+            return Err("HINA-DESK04 Wrong account".into());
         }
         self.credentials(&data)?;
         let _ = self.remember(id);
         Ok(())
     }
-    pub fn call(&self, path: &str, data: &V) -> Result<V, String> {
-        let url = self.host.trim_end_matches('/');
+
+    fn build_agent(&self) -> Result<(ureq::Agent, String), String> {
+        let url = self.host.trim_end_matches('/').to_owned();
         if !url.starts_with("https://") || url.contains(['@', '?', '#']) {
-            return Err("HTTPS required".into());
+            return Err("HINA-DESK04 HTTPS required".into());
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .into();
-        let mut req = agent.post(format!("{url}/api/v1/{path}"));
-        if path != "refresh" && !self.token.is_empty() {
-            req = req.header("authorization", format!("Bearer {}", self.token))
-        }
-        let mut reply = req.send_json(data).map_err(|e| match e {
+        Ok((agent, url))
+    }
+
+    pub fn call_method(&self, method: &str, path: &str, data: Option<&V>) -> Result<V, String> {
+        let (agent, url) = self.build_agent()?;
+        let full = format!("{url}/api/v1/{path}");
+        let reply = match method {
+            "GET" => {
+                let mut r = agent.get(&full);
+                if !self.token.is_empty() {
+                    r = r.header("authorization", format!("Bearer {}", self.token));
+                }
+                r.call()
+            }
+            "DELETE" => {
+                let mut r = agent.delete(&full);
+                if !self.token.is_empty() {
+                    r = r.header("authorization", format!("Bearer {}", self.token));
+                }
+                r.call()
+            }
+            "PATCH" => {
+                let mut r = agent.patch(&full);
+                if !self.token.is_empty() {
+                    r = r.header("authorization", format!("Bearer {}", self.token));
+                }
+                r.send_json(data.unwrap_or(&json!({})))
+            }
+            _ => {
+                let mut r = agent.post(&full);
+                if path != "refresh" && path != "identity/verify" && !self.token.is_empty() {
+                    r = r.header("authorization", format!("Bearer {}", self.token));
+                }
+                r.send_json(data.unwrap_or(&json!({})))
+            }
+        };
+        let mut reply = reply.map_err(|e| match e {
             ureq::Error::StatusCode(c) => format!("HTTP {c}"),
             _ => "Offline".to_owned(),
         })?;
         if !reply.status().is_success() {
-            return Err("Connection refused".into());
+            return Err(format!("HTTP {}", reply.status().as_u16()));
         }
         reply
             .body_mut()
             .read_json()
-            .map_err(|_| "Invalid response".into())
+            .map_err(|_| "HINA-DESK04 Invalid response".into())
     }
+
+    pub fn call(&self, path: &str, data: &V) -> Result<V, String> {
+        self.call_method("POST", path, Some(data))
+    }
+
+    /// Cryptographically verify that `new_host` is the exact same Hina server instance
+    /// BEFORE updating `self.host` or sending any bearer/refresh tokens to it.
+    pub fn verify_new_domain(&self, new_host: &str) -> Result<(), String> {
+        if self.server_id.is_empty() || self.family.is_empty() || self.proof_key.is_empty() {
+            return Err("HINA-DESK03 Re-sign in to enable domain migration".into());
+        }
+        let probe = Session {
+            host: new_host.trim().trim_end_matches('/').to_owned(),
+            server_id: self.server_id.clone(),
+            family: self.family.clone(),
+            proof_key: self.proof_key.clone(),
+            token: String::new(),
+            refresh: String::new(),
+            renew_at: 0,
+        };
+        let nonce = random_hex(16);
+        let resp = probe.call(
+            "identity/verify",
+            &json!({"family": self.family, "nonce": nonce}),
+        )?;
+        let expected = hex::encode(hmac_sha256(
+            self.proof_key.as_bytes(),
+            format!("{}:{}:{nonce}", self.server_id, self.family).as_bytes(),
+        ));
+        if txt(&resp, "serverId") != self.server_id || txt(&resp, "proof") != expected {
+            return Err("HINA-DESK03 Server identity mismatch — domain change rejected".into());
+        }
+        Ok(())
+    }
+
     pub fn sync(&self, s: &V, photos: &crate::photos::Photos) -> Result<V, String> {
         for p in rows(s, "create") {
             self.call("projects", p)?;
@@ -252,10 +519,12 @@ impl Session {
             .map(|edit| photos.prepare(self, txt(s, "id"), edit))
             .collect::<Result<Vec<_>, _>>()?;
         let changes = prepared.iter().collect::<Vec<_>>();
-        let mut reply = match self.call("sync", &json!({"changes":changes})) {
-            Err(e) if e == "HTTP 409" => {
+        let mut reply = match self.call(
+            "sync",
+            &json!({"changes": changes, "versions": s["versions"]}),
+        ) {
+            Err(e) if matches!(e.as_str(), "HTTP 409" | "HTTP 403" | "HTTP 400") => {
                 let mut blocked = Vec::new();
-                // The failed batch rolled back. Retry each task as one unit, keeping mutation IDs.
                 let mut groups = std::collections::BTreeMap::<String, Vec<&V>>::new();
                 for edit in changes {
                     groups
@@ -264,27 +533,97 @@ impl Session {
                         .push(edit);
                 }
                 for (id, group) in groups {
-                    match self.call("sync", &json!({"changes":group})) {
-                        Err(msg) if msg == "HTTP 409" => blocked.push(id),
+                    match self.call("sync", &json!({"changes": group})) {
+                        Err(msg)
+                            if matches!(msg.as_str(), "HTTP 409" | "HTTP 403" | "HTTP 400") =>
+                        {
+                            blocked.push(id)
+                        }
                         Err(other) => return Err(other),
                         _ => (),
                     }
                 }
-                let mut snapshot = self.call("sync", &json!({"changes":[]}))?;
+                let mut snapshot = self.call("sync", &json!({"changes": []}))?;
                 snapshot["blocked"] = json!(blocked);
                 snapshot
             }
             other => other?,
         };
         if !reply["projects"].is_array() || !reply["tasks"].is_array() {
-            return Err("Invalid response".into());
+            return Err("HINA-DESK04 Invalid response".into());
         }
         if reply.get("blocked").is_none() {
-            reply["blocked"] = json!([])
+            reply["blocked"] = json!([]);
         }
         Ok(reply)
     }
+
+    pub fn remember(&self, id: &str) -> std::io::Result<()> {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let mut child = Command::new("/usr/bin/secret-tool")
+            .args([
+                "store",
+                "--label=Hina",
+                "application",
+                "hina",
+                "account",
+                id,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(
+            json!({
+                "host": self.host,
+                "serverId": self.server_id,
+                "family": self.family,
+                "proofKey": self.proof_key,
+                "token": self.token,
+                "refresh": self.refresh,
+                "renew": self.renew_at
+            })
+            .to_string()
+            .as_bytes(),
+        )?;
+        if !child.wait()?.success() {
+            return Err(std::io::Error::other("HINA-DESK02 Keyring unavailable"));
+        }
+        Ok(())
+    }
+
+    pub fn restore(id: String, fallback_host: String) -> Option<Self> {
+        let out = std::process::Command::new("/usr/bin/secret-tool")
+            .args(["lookup", "application", "hina", "account", &id])
+            .output()
+            .ok()?;
+        let token = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+        let data: V = serde_json::from_str(&token).ok()?;
+        if out.status.success()
+            && txt(&data, "token").len() == 64
+            && txt(&data, "refresh").len() == 64
+        {
+            Some(Self {
+                host: if txt(&data, "host").is_empty() {
+                    fallback_host
+                } else {
+                    txt(&data, "host").into()
+                },
+                server_id: txt(&data, "serverId").into(),
+                family: txt(&data, "family").into(),
+                proof_key: txt(&data, "proofKey").into(),
+                token: txt(&data, "token").into(),
+                refresh: txt(&data, "refresh").into(),
+                renew_at: data["renew"].as_i64()?,
+            })
+        } else {
+            None
+        }
+    }
 }
+
 pub fn batch(s: &V) -> Vec<&V> {
     let mut bytes = 0;
     rows(s, "pending")
@@ -292,10 +631,11 @@ pub fn batch(s: &V) -> Vec<&V> {
         .take(100)
         .take_while(|c| {
             bytes += c.to_string().len() + 1;
-            bytes < 950000
+            bytes < 950_000
         })
         .collect()
 }
+
 pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
     let blocked = rows(reply, "blocked");
     let mut drafts = rows(&s, "drafts").to_vec();
@@ -305,22 +645,48 @@ pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
         }
     }
     s["drafts"] = json!(drafts);
-    let pending = s["pending"].as_array_mut().unwrap();
-    pending.drain(..n);
-    pending.retain(|c| !blocked.contains(&c["body"]["id"]));
     let mut tasks = rows(reply, "tasks").to_vec();
+    if reply["delta"] == true {
+        let replaced: std::collections::HashSet<_> =
+            rows(reply, "tasks").iter().map(|t| txt(t, "id")).collect();
+        let removed: std::collections::HashSet<_> = rows(reply, "removed")
+            .iter()
+            .map(|t| (txt(t, "id"), txt(t, "project")))
+            .collect();
+        tasks.extend(
+            rows(&s, "tasks")
+                .iter()
+                .filter(|t| {
+                    !replaced.contains(txt(t, "id"))
+                        && !removed.contains(&(txt(t, "id"), txt(t, "project")))
+                })
+                .cloned(),
+        );
+    }
+    s["versions"] = reply["versions"].clone();
+    if reply["preferences"].is_object() {
+        s["preferences"] = reply["preferences"].clone();
+    }
+    if reply["serverId"].is_string() {
+        s["serverId"] = reply["serverId"].clone();
+    }
+    let pending = s["pending"].as_array_mut().unwrap();
+    pending.drain(..n.min(pending.len()));
+    pending.retain(|c| !blocked.contains(&c["body"]["id"]));
+
     for c in pending {
         tasks.retain(|t| t["id"] != c["body"]["id"]);
-        tasks.insert(0, c["body"].clone())
+        tasks.insert(0, c["body"].clone());
     }
     let create = s["create"].as_array_mut().unwrap();
-    create.drain(..p);
+    create.drain(..p.min(create.len()));
     let mut projects = rows(reply, "projects").to_vec();
     projects.extend(create.iter().cloned());
     s["projects"] = json!(projects);
     s["tasks"] = json!(tasks);
     s
 }
+
 pub fn keep_copy(s: &mut V) {
     let mut copy = s["drafts"].as_array_mut().unwrap().remove(0);
     for field in [
@@ -358,13 +724,13 @@ mod tests {
         s["id"] = json!("u");
         apply(
             &mut s,
-            json!({"id":"a","title":"mine","project":"shared"}),
+            json!({"id": "a", "title": "mine", "project": "shared"}),
             false,
         );
-        apply(&mut s, json!({"id":"b","title":"accepted"}), false);
+        apply(&mut s, json!({"id": "b", "title": "accepted"}), false);
         let mut reply = empty();
         reply["blocked"] = json!(["a"]);
-        reply["tasks"] = json!([{"id":"a","title":"remote"},{"id":"b","title":"accepted"}]);
+        reply["tasks"] = json!([{"id": "a", "title": "remote"}, {"id": "b", "title": "accepted"}]);
         let mut out = reconcile(s, &reply, 2, 0);
         assert!(rows(&out, "pending").is_empty());
         assert_eq!(out["drafts"][0]["title"], "mine");
@@ -374,100 +740,52 @@ mod tests {
         assert_ne!(out["pending"][0]["body"]["id"], "a");
     }
     #[test]
-    fn moving() {
+    fn moving_and_golden_views() {
         let mut s = empty();
-        let mut b = json!({"id":"1","title":"A","project":"inbox","day":"2026-12-22"});
+        let mut b = json!({"id": "1", "title": "A", "project": "inbox", "day": "2026-12-22"});
         apply(&mut s, b.clone(), false);
         assert_eq!(s["tasks"][0]["project"], "date");
         b["project"] = json!("date");
         b["day"] = json!("");
         apply(&mut s, b, false);
-        assert_eq!(s["tasks"][0]["project"], "inbox")
-    }
-    #[test]
-    fn overlap() {
-        let s = empty();
-        let t = json!({"day":"2026-12-22"});
-        for v in ["tomorrow", "next"] {
-            assert!(matches_view(&s, &t, v, "2026-12-21", "2026-12-22"))
-        }
-    }
-    #[test]
-    fn offline_overlay() {
-        let mut s = empty();
-        s["id"] = json!("u");
-        apply(&mut s, json!({"id":"a","title":"late"}), false);
-        let r = reconcile(s, &empty(), 0, 0);
-        assert_eq!(r["tasks"][0]["title"], "late")
-    }
-}
+        assert_eq!(s["tasks"][0]["project"], "inbox");
 
-impl Store {
-    pub fn select(&self, id: &str) -> bool {
-        self.save(&json!({"id":"active", "selected":id}))
-    }
-    pub fn selected(&self) -> V {
-        let index = self.load("active");
-        self.load(index["selected"].as_str().unwrap_or("local"))
-    }
-}
-impl Session {
-    pub fn remember(&self, id: &str) -> std::io::Result<()> {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
-        let mut child = Command::new("/usr/bin/secret-tool")
-            .args([
-                "store",
-                "--label=Hina",
-                "application",
-                "hina",
-                "account",
-                id,
-                "server",
-                &self.host,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()?;
-        child.stdin.take().unwrap().write_all(
-            json!({"token":self.token,"refresh":self.refresh,"renew":self.renew_at})
-                .to_string()
-                .as_bytes(),
-        )?;
-        if !child.wait()?.success() {
-            return Err(std::io::Error::other("Keyring unavailable"));
+        let raw = include_str!("../docs/examples.json");
+        let doc: V = serde_json::from_str(raw).unwrap();
+        let today = doc["views"]["today"].as_str().unwrap();
+        let tomorrow = doc["views"]["tomorrow"].as_str().unwrap();
+        for c in doc["views"]["cases"].as_array().unwrap() {
+            for v in c["in"].as_array().unwrap() {
+                assert!(matches_view(
+                    &s,
+                    &c["task"],
+                    v.as_str().unwrap(),
+                    today,
+                    tomorrow
+                ));
+            }
+            for v in c["not_in"].as_array().unwrap() {
+                assert!(!matches_view(
+                    &s,
+                    &c["task"],
+                    v.as_str().unwrap(),
+                    today,
+                    tomorrow
+                ));
+            }
         }
-        Ok(())
     }
-    pub fn restore(id: String, host: String) -> Option<Self> {
-        let out = std::process::Command::new("/usr/bin/secret-tool")
-            .args([
-                "lookup",
-                "application",
-                "hina",
-                "account",
-                &id,
-                "server",
-                &host,
-            ])
-            .output()
-            .ok()?;
-        let token = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-        let data: V = serde_json::from_str(&token).ok()?;
-        if out.status.success()
-            && txt(&data, "token").len() == 64
-            && txt(&data, "refresh").len() == 64
-        {
-            Some(Self {
-                host,
-                token: txt(&data, "token").into(),
-                refresh: txt(&data, "refresh").into(),
-                renew_at: data["renew"].as_i64()?,
-            })
-        } else {
-            None
-        }
+    #[test]
+    fn delta_removes_moves_and_keeps_edits() {
+        let mut s = empty();
+        s["tasks"] = json!([{"id": "a", "project": "p"}, {"id": "b", "project": "p"}, {"id": "c", "project": "p"}]);
+        s["pending"] = json!([{"body": {"id": "a", "title": "draft"}}]);
+        let reply = json!({"delta": true, "versions": {"p": 2}, "tasks": [{"id": "a", "title": "server"}], "removed": [{"id": "b", "project": "p"}]});
+        let out = reconcile(s, &reply, 0, 0);
+        assert_eq!(
+            out["tasks"],
+            json!([{"id": "a", "title": "draft"}, {"id": "c", "project": "p"}])
+        );
+        assert_eq!(out["versions"], reply["versions"]);
     }
 }

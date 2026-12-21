@@ -1,0 +1,40 @@
+app-id: io.github.yrmuq.hina
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: hina-desktop
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.portal.Desktop
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_NET_OFFLINE: 'true'
+modules:
+  - name: hina-desktop
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline --locked
+      - install -Dm755 target/release/hina-desktop /app/bin/hina-desktop
+      - install -Dm644 packaging/hina.desktop /app/share/applications/io.github.yrmuq.hina.desktop
+      - install -Dm644 packaging/hina.svg /app/share/icons/hicolor/scalable/apps/io.github.yrmuq.hina.svg
+      - install -Dm644 languages/English.ini /app/share/hina/languages/English.ini
+      - install -Dm644 languages/Russian.ini /app/share/hina/languages/Russian.ini
+      - install -Dm644 LICENSE /app/share/doc/hina/LICENSE
+    sources:
+      - type: dir
+        path: ../../
+        skip:
+          - .git
+          - .flatpak-builder
+          - dist
+          - shared-ci
+          - target
