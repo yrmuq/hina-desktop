@@ -133,34 +133,40 @@ pub fn deleted_ancestor_ids(s: &V) -> std::collections::HashSet<&str> {
     let tasks = rows(s, "tasks");
     let by_id: std::collections::HashMap<&str, &V> =
         tasks.iter().map(|row| (txt(row, "id"), row)).collect();
-    let mut cache: std::collections::HashMap<&str, bool> =
+    let mut cache: std::collections::HashMap<(&str, &str), bool> =
         std::collections::HashMap::with_capacity(tasks.len());
     let mut out = std::collections::HashSet::new();
     for t in tasks {
         let tid = txt(t, "id");
         let mut chain = Vec::new();
         let mut cur = txt(t, "parent");
+        let mut child_proj = txt(t, "project");
         let mut is_del = false;
         for _ in 0..64 {
             if cur.is_empty() {
                 break;
             }
-            if let Some(&cached) = cache.get(cur) {
+            if let Some(&cached) = cache.get(&(cur, child_proj)) {
                 is_del = cached;
                 break;
             }
             let Some(p) = by_id.get(cur) else {
                 break;
             };
+            // Cross-project subtasks stay alive if their parent in another project is trashed.
+            if txt(p, "project") != child_proj {
+                break;
+            }
             if p["deleted"] == true {
                 is_del = true;
                 break;
             }
-            chain.push(cur);
+            chain.push((cur, child_proj));
+            child_proj = txt(p, "project");
             cur = txt(p, "parent");
         }
-        for c in chain {
-            cache.insert(c, is_del);
+        for key in chain {
+            cache.insert(key, is_del);
         }
         if is_del {
             out.insert(tid);
@@ -175,6 +181,7 @@ pub fn has_deleted_ancestor(s: &V, t: &V) -> bool {
         .map(|row| (txt(row, "id"), row))
         .collect();
     let mut cur = txt(t, "parent");
+    let mut child_proj = txt(t, "project");
     for _ in 0..64 {
         if cur.is_empty() {
             return false;
@@ -182,14 +189,19 @@ pub fn has_deleted_ancestor(s: &V, t: &V) -> bool {
         let Some(p) = by_id.get(cur) else {
             return false;
         };
+        if txt(p, "project") != child_proj {
+            return false;
+        }
         if p["deleted"] == true {
             return true;
         }
+        child_proj = txt(p, "project");
         cur = txt(p, "parent");
     }
     false
 }
 
+#[allow(dead_code)]
 pub fn child_tasks<'a>(s: &'a V, parent_id: &str) -> Vec<&'a V> {
     let mut out: Vec<&V> = rows(s, "tasks")
         .iter()
@@ -299,14 +311,8 @@ pub fn migrate_inline_subtasks(s: &mut V) {
 }
 
 pub fn route(s: &V, b: &mut V) {
-    // Subtasks inherit their parent's project; never split them via inbox/date routing.
+    // Subtasks keep their chosen project and are never auto-split by inbox/date routing.
     if !txt(b, "parent").is_empty() {
-        if let Some(p) = rows(s, "tasks")
-            .iter()
-            .find(|t| txt(t, "id") == txt(b, "parent"))
-        {
-            b["project"] = p["project"].clone();
-        }
         return;
     }
     let inbox_id = bound(s, "inbox");
@@ -432,13 +438,17 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
             before.as_ref().is_some_and(|old| old["deleted"] == true) && b["deleted"] != true;
         if moved_proj || trashed_now || restored_now {
             let root_id = txt(&b, "id").to_owned();
+            let orig_proj = before
+                .as_ref()
+                .map(|old| txt(old, "project").to_owned())
+                .unwrap_or_else(|| txt(&b, "project").to_owned());
             let mut stack = vec![root_id.clone()];
             let mut seen = std::collections::HashSet::new();
             seen.insert(root_id);
             let mut desc_ids = Vec::new();
             while let Some(cur) = stack.pop() {
                 for row in list.iter() {
-                    if txt(row, "parent") == cur {
+                    if txt(row, "parent") == cur && txt(row, "project") == orig_proj {
                         let cid = txt(row, "id").to_owned();
                         if seen.insert(cid.clone()) {
                             desc_ids.push(cid.clone());
@@ -556,6 +566,14 @@ pub struct LocalSettings {
     pub window_height: f32,
     #[serde(default = "def_sidebar_width")]
     pub sidebar_width: f32,
+    #[serde(default = "def_true")]
+    pub projects_open: bool,
+    #[serde(default)]
+    pub tags_open: bool,
+}
+
+fn def_true() -> bool {
+    true
 }
 
 fn def_auto() -> String {
@@ -584,6 +602,8 @@ impl Default for LocalSettings {
             window_width: def_width(),
             window_height: def_height(),
             sidebar_width: def_sidebar_width(),
+            projects_open: true,
+            tags_open: false,
         }
     }
 }
@@ -1431,7 +1451,7 @@ mod tests {
             rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["project"],
             "p2"
         );
-        // Trashing parent cascades to child; restoring restores child.
+        // Trashing parent cascades to same-project child; restoring restores child.
         let mut trashed = rows(&s, "tasks")
             .iter()
             .find(|t| t["id"] == "root")
@@ -1454,6 +1474,37 @@ mod tests {
             rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["deleted"],
             false
         );
+        // Moving subtask to another project decouples it from parent's move/trash cascades.
+        let mut split_child = rows(&s, "tasks")
+            .iter()
+            .find(|t| t["id"] == "c1")
+            .unwrap()
+            .clone();
+        split_child["project"] = json!("inbox");
+        apply(&mut s, split_child, false);
+        assert_eq!(
+            rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["project"],
+            "inbox"
+        );
+        assert_eq!(
+            rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["parent"],
+            "root"
+        );
+        let mut trashed_again = rows(&s, "tasks")
+            .iter()
+            .find(|t| t["id"] == "root")
+            .unwrap()
+            .clone();
+        trashed_again["deleted"] = json!(true);
+        apply(&mut s, trashed_again, false);
+        assert_ne!(
+            rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["deleted"],
+            true
+        );
+        assert!(!has_deleted_ancestor(
+            &s,
+            rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()
+        ));
     }
     #[test]
     fn migrates_local_to_account_and_purges_trash() {
