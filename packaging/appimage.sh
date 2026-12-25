@@ -10,7 +10,7 @@ cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 appdir="$work/Hina.AppDir"
-mkdir -p "$appdir/usr/bin" "$appdir/usr/share/hina/languages" "$appdir/usr/share/hina/fonts" "$appdir/usr/share/doc/hina"
+mkdir -p "$appdir/usr/bin" "$appdir/usr/share/hina/languages" "$appdir/usr/share/hina/fonts" "$appdir/usr/share/hina/icons" "$appdir/usr/share/doc/hina"
 install -m755 "$binary" "$appdir/usr/bin/hina-desktop"
 install -m644 "$root/languages/English.ini" "$appdir/usr/share/hina/languages/English.ini"
 install -m644 "$root/languages/Russian.ini" "$appdir/usr/share/hina/languages/Russian.ini"
@@ -22,8 +22,10 @@ if [[ -n "$fonts_dir" && -d "$fonts_dir" ]]; then
         fi
     done
 fi
-cp hina.desktop hina.svg "$appdir"
-rsvg-convert -w 256 -h 256 hina.svg -o "$appdir/hina.png"
+cp hina.desktop "$appdir"
+install -m644 hina-square.png "$appdir/hina.png"
+install -m644 hina-square.png "$appdir/usr/share/hina/icons/hina-square.png"
+install -m644 hina-round.png "$appdir/usr/share/hina/icons/hina-round.png"
 chmod -R a+rX "$appdir"
 ln -s usr/bin/hina-desktop "$appdir/AppRun"
 

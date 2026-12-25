@@ -480,6 +480,8 @@ pub struct LocalSettings {
     pub theme: String,
     #[serde(default = "def_auto")]
     pub language: String,
+    #[serde(default = "def_square")]
+    pub icon_style: String,
     #[serde(default)]
     pub path_mappings: Vec<PathMapping>,
     #[serde(default = "def_width")]
@@ -492,6 +494,9 @@ pub struct LocalSettings {
 
 fn def_auto() -> String {
     "auto".into()
+}
+fn def_square() -> String {
+    "square".into()
 }
 fn def_width() -> f32 {
     1180.0
@@ -508,6 +513,7 @@ impl Default for LocalSettings {
         Self {
             theme: def_auto(),
             language: def_auto(),
+            icon_style: def_square(),
             path_mappings: Vec::new(),
             window_width: def_width(),
             window_height: def_height(),
@@ -610,6 +616,127 @@ impl Store {
         let index = self.load("active");
         self.load(index["selected"].as_str().unwrap_or("local"))
     }
+
+    pub fn local_task_count(&self) -> usize {
+        let local = self.load("local");
+        rows(&local, "tasks")
+            .iter()
+            .filter(|t| t["deleted"] != true)
+            .count()
+    }
+}
+
+/// Permanently remove all trashed tasks (and trashed projects) from a profile snapshot.
+pub fn purge_trash_local(s: &mut V) -> usize {
+    let mut removed = 0usize;
+    let to_drop: std::collections::HashSet<String> = rows(s, "tasks")
+        .iter()
+        .filter(|t| t["deleted"] == true || has_deleted_ancestor(s, t))
+        .map(|t| txt(t, "id").to_owned())
+        .collect();
+    if let Some(arr) = s["tasks"].as_array_mut() {
+        let before = arr.len();
+        arr.retain(|t| !to_drop.contains(txt(t, "id")));
+        removed += before.saturating_sub(arr.len());
+    }
+    if let Some(arr) = s["projects"].as_array_mut() {
+        let before = arr.len();
+        arr.retain(|p| p["deleted"] != true);
+        removed += before.saturating_sub(arr.len());
+    }
+    removed
+}
+
+/// Copy non-deleted local tasks and custom local projects into an online profile using fresh IDs.
+pub fn migrate_local_to_account(local: &V, account: &mut V) -> (usize, usize) {
+    let mut proj_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let local_inbox = bound(local, "inbox");
+    let local_date = bound(local, "date");
+    let acct_inbox = bound(account, "inbox");
+    let acct_date = bound(account, "date");
+    proj_map.insert(local_inbox, acct_inbox.clone());
+    proj_map.insert(local_date, acct_date);
+
+    let mut added_projects = 0usize;
+    let custom_projs: Vec<V> = rows(local, "projects")
+        .iter()
+        .filter(|p| !is_hidden_project(local, p) && p["deleted"] != true)
+        .cloned()
+        .collect();
+    for p in &custom_projs {
+        proj_map.insert(txt(p, "id").to_owned(), uid());
+    }
+    for mut p in custom_projs {
+        let old_id = txt(&p, "id").to_owned();
+        let new_id = proj_map.get(&old_id).cloned().unwrap_or_else(uid);
+        p["id"] = json!(new_id);
+        let old_par = txt(&p, "parent").to_owned();
+        if !old_par.is_empty() {
+            if let Some(np) = proj_map.get(&old_par) {
+                p["parent"] = json!(np);
+            } else {
+                p.as_object_mut().unwrap().remove("parent");
+            }
+        }
+        apply(account, p, true);
+        added_projects += 1;
+    }
+
+    let live_tasks: Vec<V> = rows(local, "tasks")
+        .iter()
+        .filter(|t| t["deleted"] != true && !has_deleted_ancestor(local, t))
+        .cloned()
+        .collect();
+    let mut task_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for t in &live_tasks {
+        task_map.insert(txt(t, "id").to_owned(), uid());
+    }
+    // Insert parents before children so parent inheritance resolves cleanly.
+    let mut ordered = live_tasks;
+    ordered.sort_by_key(|t| {
+        let mut depth = 0usize;
+        let mut cur = txt(t, "parent");
+        for _ in 0..64 {
+            if cur.is_empty() {
+                break;
+            }
+            depth += 1;
+            cur = rows(local, "tasks")
+                .iter()
+                .find(|x| txt(x, "id") == cur)
+                .map(|x| txt(x, "parent"))
+                .unwrap_or("");
+        }
+        depth
+    });
+    let mut added_tasks = 0usize;
+    for mut t in ordered {
+        let old_id = txt(&t, "id").to_owned();
+        t["id"] = json!(task_map.get(&old_id).cloned().unwrap_or_else(uid));
+        let old_proj = txt(&t, "project").to_owned();
+        t["project"] = json!(
+            proj_map
+                .get(&old_proj)
+                .cloned()
+                .unwrap_or_else(|| acct_inbox.clone())
+        );
+        let old_par = txt(&t, "parent").to_owned();
+        if !old_par.is_empty() {
+            if let Some(np) = task_map.get(&old_par) {
+                t["parent"] = json!(np);
+            } else {
+                t.as_object_mut().unwrap().remove("parent");
+            }
+        }
+        if let Some(o) = t.as_object_mut() {
+            o.remove("rev");
+            o.remove("successor");
+            o.remove("comments");
+        }
+        apply(account, t, false);
+        added_tasks += 1;
+    }
+    (added_projects, added_tasks)
 }
 
 #[derive(Clone)]
@@ -1089,5 +1216,38 @@ mod tests {
             rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["deleted"],
             false
         );
+    }
+    #[test]
+    fn migrates_local_to_account_and_purges_trash() {
+        let mut local = empty();
+        local["projects"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "lp1", "name": "Work", "icon": "💼"}));
+        local["tasks"] = json!([
+            {"id": "lt1", "project": "lp1", "title": "Plan"},
+            {"id": "lt2", "project": "lp1", "parent": "lt1", "title": "Draft"},
+            {"id": "lt3", "project": "inbox", "title": "Gone", "deleted": true}
+        ]);
+        let mut acct = empty();
+        acct["id"] = json!("srv|u1");
+        let (ap, at) = migrate_local_to_account(&local, &mut acct);
+        assert_eq!(ap, 1);
+        assert_eq!(at, 2);
+        let parent = rows(&acct, "tasks")
+            .iter()
+            .find(|t| t["title"] == "Plan")
+            .unwrap();
+        let child = rows(&acct, "tasks")
+            .iter()
+            .find(|t| t["title"] == "Draft")
+            .unwrap();
+        assert_eq!(child["parent"], parent["id"]);
+        assert_ne!(parent["id"], "lt1");
+        assert_eq!(rows(&acct, "pending").len(), 2);
+        assert_eq!(rows(&acct, "create").len(), 1);
+        let purged = purge_trash_local(&mut local);
+        assert_eq!(purged, 1);
+        assert_eq!(rows(&local, "tasks").len(), 2);
     }
 }

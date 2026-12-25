@@ -14,6 +14,8 @@ const ICON_CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const ICON_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M18 13h-5v5c0 .55-.45 1-1 1s-1-.45-1-1v-5H6c-.55 0-1-.45-1-1s.45-1 1-1h5V6c0-.55.45-1 1-1s1 .45 1 1v5h5c.55 0 1 .45 1 1s-.45 1-1 1z"/></svg>"#;
 const ICON_CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M9 16.17L5.53 12.7c-.39-.39-1.02-.39-1.41 0-.39.39-.39 1.02 0 1.41l4.18 4.18c.39.39 1.02.39 1.41 0L20.29 7.71c.39-.39.39-1.02 0-1.41-.39-.39-1.02-.39-1.41 0L9 16.17z"/></svg>"#;
 const ICON_SUN_PNG: &[u8] = include_bytes!("../assets/sun.png");
+pub const APP_ICON_SQUARE: &[u8] = include_bytes!("../assets/icon-square.png");
+pub const APP_ICON_ROUND: &[u8] = include_bytes!("../assets/icon-round.png");
 
 impl AssetSource for HinaAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
@@ -28,6 +30,8 @@ impl AssetSource for HinaAssets {
             "icons/plus.svg" => Some(ICON_PLUS),
             "icons/check.svg" => Some(ICON_CHECK),
             "icons/sun.png" => Some(ICON_SUN_PNG),
+            "icons/hina-square.png" => Some(APP_ICON_SQUARE),
+            "icons/hina-round.png" => Some(APP_ICON_ROUND),
             _ => None,
         };
         Ok(data.map(Cow::Borrowed))
@@ -45,6 +49,8 @@ impl AssetSource for HinaAssets {
             "icons/plus.svg".into(),
             "icons/check.svg".into(),
             "icons/sun.png".into(),
+            "icons/hina-square.png".into(),
+            "icons/hina-round.png".into(),
         ])
     }
 }

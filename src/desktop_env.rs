@@ -80,3 +80,24 @@ pub fn read_clipboard_image() -> Result<Vec<u8>, String> {
     }
     Err("HINA-DESK05 No image found in clipboard (install wl-clipboard or xclip)".into())
 }
+
+/// Install the chosen app icon into XDG hicolor icons (skipped inside Flatpak sandboxes).
+pub fn install_user_icon(bytes: &[u8]) {
+    if std::env::var("FLATPAK_ID").is_ok() {
+        return;
+    }
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        });
+    if let Some(dir) = data_home.map(|d| d.join("icons/hicolor/256x256/apps")) {
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = fs::write(dir.join("hina.png"), bytes);
+        }
+    }
+}

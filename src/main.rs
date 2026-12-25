@@ -99,6 +99,71 @@ fn emoji_span(em: impl Into<SharedString>, size_px: f32) -> Div {
 }
 
 const WEEKDAYS: &[&str] = &["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+const ALL_TOKEN_PERMS: &[&str] = &[
+    "tasks:read",
+    "tasks:create",
+    "tasks:update",
+    "tasks:delete",
+    "projects:read",
+    "projects:write",
+    "comments:write",
+    "attachments:write",
+    "webhooks:manage",
+];
+const MONTH_SHORT_EN: &[&str] = &[
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const MONTH_SHORT_RU: &[&str] = &[
+    "Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек",
+];
+
+fn parse_monthly_days_input(raw: &str) -> Result<Vec<i8>, String> {
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let d: i8 = tok
+            .parse()
+            .map_err(|_| "HINA-DESK04 Invalid monthly day".to_owned())?;
+        if d != -1 && !(1..=31).contains(&d) {
+            return Err("HINA-DESK04 Monthly days must be 1..31 or -1".into());
+        }
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_monthly_weekdays_input(raw: &str) -> Result<Vec<V>, String> {
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let up = tok.to_ascii_uppercase();
+        if up.len() < 3 {
+            return Err("HINA-DESK04 Use format like 1FR,3FR,-1MO".into());
+        }
+        let (n_str, wd) = up.split_at(up.len() - 2);
+        let n: i8 = n_str
+            .parse()
+            .map_err(|_| "HINA-DESK04 Use format like 1FR,3FR,-1MO".to_owned())?;
+        if n == 0 || !(-5..=5).contains(&n) || !WEEKDAYS.contains(&wd) {
+            return Err("HINA-DESK04 Use format like 1FR,3FR,-1MO".into());
+        }
+        out.push(json!({"nth": n, "weekday": wd}));
+    }
+    Ok(out)
+}
+
+fn format_reminder_mins(mins: u64) -> String {
+    if mins == 0 {
+        return "0m".into();
+    }
+    if mins % 1440 == 0 {
+        return format!("{}d", mins / 1440);
+    }
+    if mins % 60 == 0 {
+        return format!("{}h", mins / 60);
+    }
+    format!("{mins}m")
+}
 
 struct Hina {
     store: Store,
@@ -111,6 +176,8 @@ struct Hina {
     draft: V,
     md_preview: bool,
     collapsed_projects: HashSet<String>,
+    collapsed_tasks: HashSet<String>,
+    archived_open: bool,
     emoji_group: usize,
     emoji_query: String,
     search_open: bool,
@@ -123,6 +190,8 @@ struct Hina {
     inputs: Vec<Entity<InputState>>,
     message: String,
     info_banner: String,
+    last_undo: Option<(String, V, bool)>,
+    local_migration_dismissed: bool,
     busy: bool,
     session: Option<Session>,
     seed: String,
@@ -130,7 +199,12 @@ struct Hina {
     preview: Option<std::sync::Arc<gpui::Image>>,
     sessions_list: Vec<V>,
     grants_list: Vec<V>,
+    webhooks_list: Vec<V>,
     token_never_expires: bool,
+    token_all_projects: bool,
+    token_project_ids: HashSet<String>,
+    token_permissions: HashSet<String>,
+    member_prefs_draft: V,
     recovery_remaining: i64,
     autostart: bool,
     quick_add_mode: bool,
@@ -254,6 +328,8 @@ impl Hina {
             draft: V::Null,
             md_preview: false,
             collapsed_projects: HashSet::new(),
+            collapsed_tasks: HashSet::new(),
+            archived_open: false,
             emoji_group: 6,
             emoji_query: String::new(),
             search_open: false,
@@ -264,6 +340,8 @@ impl Hina {
             inputs: vec![],
             message: String::new(),
             info_banner: String::new(),
+            last_undo: None,
+            local_migration_dismissed: false,
             busy: false,
             session: None,
             seed: String::new(),
@@ -271,7 +349,16 @@ impl Hina {
             preview: None,
             sessions_list: Vec::new(),
             grants_list: Vec::new(),
+            webhooks_list: Vec::new(),
             token_never_expires: false,
+            token_all_projects: true,
+            token_project_ids: HashSet::new(),
+            token_permissions: ALL_TOKEN_PERMS
+                .iter()
+                .filter(|p| **p != "webhooks:manage")
+                .map(|p| (*p).to_owned())
+                .collect(),
+            member_prefs_draft: json!({}),
             recovery_remaining: 0,
             autostart,
             quick_add_mode,
@@ -460,7 +547,8 @@ impl Hina {
                     let _ = session.renew(&profile);
                     let sessions = session.call_method("GET", "sessions", None).ok();
                     let grants = session.call_method("GET", "grants", None).ok();
-                    (sessions, grants)
+                    let webhooks = session.call_method("GET", "webhooks", None).ok();
+                    (sessions, grants, webhooks)
                 })
                 .await;
             let _ = this.update(cx, |h, cx| {
@@ -470,6 +558,9 @@ impl Hina {
                 }
                 if let Some(g) = res.1 {
                     h.grants_list = rows(&g, "grants").to_vec();
+                }
+                if let Some(w) = res.2 {
+                    h.webhooks_list = rows(&w, "webhooks").to_vec();
                 }
                 cx.notify();
             });
@@ -513,6 +604,27 @@ impl Hina {
         let int_ph = self.t(47).to_owned();
         let end_ph = self.t(50).to_owned();
         let max_ph = self.t(51).to_owned();
+        let mdays_ph = self.t(148).to_owned();
+        let mwds_ph = self.t(149).to_owned();
+        let mdays_val = b["recurrence"]["monthlyDays"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(V::as_i64)
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let mwds_val = b["recurrence"]["monthlyWeekdays"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|o| Some(format!("{}{}", o["nth"].as_i64()?, txt(o, "weekday"))))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
 
         self.fields(
             &[
@@ -532,6 +644,8 @@ impl Hina {
                 (&int_ph, &rec_interval, false),           // 13
                 (&end_ph, &rec_end, false),                // 14
                 (&max_ph, &rec_max, false),                // 15
+                (&mdays_ph, &mdays_val, false),            // 16
+                (&mwds_ph, &mwds_val, false),              // 17
             ],
             win,
             cx,
@@ -559,6 +673,8 @@ impl Hina {
         let s_rem = self.t(96).to_owned();
         let s_loc = self.t(97).to_owned();
         let s_def_time = self.t(116).to_owned();
+        let s_wh_name = self.t(152).to_owned();
+        let s_wh_url = self.t(153).to_owned();
 
         self.fields(
             &[
@@ -572,6 +688,8 @@ impl Hina {
                 (&s_rem, "", false),             // 7 path map remote
                 (&s_loc, "", false),             // 8 path map local
                 (&s_def_time, &rem_time, false), // 9 default reminder time
+                (&s_wh_name, "", false),         // 10 webhook name
+                (&s_wh_url, "https://", false),  // 11 webhook url
             ],
             win,
             cx,
@@ -820,7 +938,25 @@ impl Hina {
         b["tags"] = json!(tags_raw);
         b["url"] = json!(url_str);
         b["fileUrl"] = json!(file_url);
-        b["offset"] = json!(offset_str);
+        let mut rems: Vec<u64> = b["reminders"]
+            .as_array()
+            .map(|a| a.iter().filter_map(V::as_u64).collect())
+            .unwrap_or_default();
+        if !rems.is_empty() {
+            rems.sort_unstable();
+            rems.dedup();
+            b["reminders"] = json!(rems);
+            b["offset"] = json!(rems[0].to_string());
+        } else {
+            b["offset"] = json!(offset_str);
+            if !offset_str.is_empty() {
+                if let Ok(m) = offset_str.parse::<u64>() {
+                    b["reminders"] = json!([m]);
+                }
+            } else if let Some(o) = b.as_object_mut() {
+                o.remove("reminders");
+            }
+        }
 
         if b["daily"] == true {
             let interval = self
@@ -847,6 +983,39 @@ impl Hina {
                 )
             });
             rec.insert("interval".into(), json!(interval));
+            let freq_now = rec
+                .get("freq")
+                .and_then(V::as_str)
+                .unwrap_or("daily")
+                .to_owned();
+            if matches!(freq_now.as_str(), "monthly" | "yearly") {
+                match parse_monthly_days_input(&self.field(16, cx)) {
+                    Ok(days) if !days.is_empty() => {
+                        rec.insert("monthlyDays".into(), json!(days));
+                    }
+                    Ok(_) => {
+                        rec.remove("monthlyDays");
+                    }
+                    Err(e) => {
+                        self.message = e;
+                        cx.notify();
+                        return;
+                    }
+                }
+                match parse_monthly_weekdays_input(&self.field(17, cx)) {
+                    Ok(wds) if !wds.is_empty() => {
+                        rec.insert("monthlyWeekdays".into(), json!(wds));
+                    }
+                    Ok(_) => {
+                        rec.remove("monthlyWeekdays");
+                    }
+                    Err(e) => {
+                        self.message = e;
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
             if !end_date.is_empty() {
                 if end_date.parse::<chrono::NaiveDate>().is_err() {
                     self.message = "HINA-DESK04 Invalid recurrence end date".into();
@@ -983,6 +1152,160 @@ impl Hina {
                 self.local_cfg.language = id.to_owned();
                 self.store.save_local_settings(&self.local_cfg);
             }
+            "icon_style" => {
+                let style = if id == "round" { "round" } else { "square" };
+                self.local_cfg.icon_style = style.to_owned();
+                self.store.save_local_settings(&self.local_cfg);
+                let bytes = if style == "round" {
+                    icons::APP_ICON_ROUND
+                } else {
+                    icons::APP_ICON_SQUARE
+                };
+                desktop_env::install_user_icon(bytes);
+            }
+            "toggle_archived_section" => {
+                self.archived_open = !self.archived_open;
+            }
+            "toggle_task_collapse" => {
+                if !self.collapsed_tasks.remove(id) {
+                    self.collapsed_tasks.insert(id.to_owned());
+                }
+            }
+            "dismiss_local_migration" => {
+                self.local_migration_dismissed = true;
+            }
+            "migrate_local" if !self.busy && self.session.is_some() => {
+                let local = self.store.load("local");
+                let mut s = self.state.clone();
+                let (ap, at) = migrate_local_to_account(&local, &mut s);
+                if at > 0 || ap > 0 {
+                    if self.save(s) {
+                        self.local_migration_dismissed = true;
+                        self.info_banner = format!("{}: {at} ({}: {ap})", self.t(134), self.t(132));
+                        self.sync(cx);
+                    }
+                }
+            }
+            "archive_project" => {
+                let pid = self.view.clone();
+                let mut next_val = true;
+                let mut s = self.state.clone();
+                if let Some(arr) = s["projects"].as_array_mut() {
+                    if let Some(slot) = arr.iter_mut().find(|p| p["id"] == pid) {
+                        next_val = slot["archived"] != true;
+                        slot["archived"] = json!(next_val);
+                    }
+                }
+                self.save(s);
+                if let Some(mut session) = self.session.clone() {
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = session.renew(&profile);
+                            let _ = session.call_method(
+                                "PATCH",
+                                &format!("projects/{pid}"),
+                                Some(&json!({"archived": next_val})),
+                            );
+                        })
+                        .detach();
+                }
+                if next_val {
+                    self.view = "today".into();
+                }
+            }
+            "restore_project" => {
+                let pid = id.to_owned();
+                let mut s = self.state.clone();
+                if let Some(arr) = s["projects"].as_array_mut() {
+                    if let Some(slot) = arr.iter_mut().find(|p| p["id"] == pid) {
+                        slot["deleted"] = json!(false);
+                    }
+                }
+                self.save(s);
+            }
+            "purge_trash" => {
+                let mut s = self.state.clone();
+                let count = purge_trash_local(&mut s);
+                self.save(s);
+                if let Some(mut session) = self.session.clone() {
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.spawn(async move |this, cx| {
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let _ = session.renew(&profile);
+                                session.call_method("POST", "trash/purge", Some(&json!({})))
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            h.sync(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                self.info_banner = format!("{}: {count}", self.t(141));
+            }
+            "undo_last" => {
+                if let Some((_, prev, was_online_recurring)) = self.last_undo.take() {
+                    if was_online_recurring {
+                        if let Some(mut session) = self.session.clone() {
+                            let tid = txt(&prev, "id").to_owned();
+                            let profile = txt(&self.state, "id").to_owned();
+                            self.busy = true;
+                            cx.spawn(async move |this, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        session.renew(&profile)?;
+                                        session.call_method(
+                                            "POST",
+                                            &format!("tasks/{tid}/undo"),
+                                            Some(&json!({})),
+                                        )
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |h, cx| {
+                                    h.busy = false;
+                                    match res {
+                                        Ok(_) => h.sync(cx),
+                                        Err(e) => h.message = e,
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }
+                    } else {
+                        self.apply_and_sync(prev, false, false, cx);
+                    }
+                }
+            }
+            "move_task_up" | "move_task_down" => {
+                let now = day(0);
+                let next = day(1);
+                let mut visible: Vec<&V> = rows(&self.state, "tasks")
+                    .iter()
+                    .filter(|t| matches_view(&self.state, t, &self.view, &now, &next))
+                    .collect();
+                visible.sort_by(|a, b| {
+                    txt(a, "sortOrder")
+                        .cmp(txt(b, "sortOrder"))
+                        .then_with(|| txt(a, "day").cmp(txt(b, "day")))
+                });
+                if let Some(pos) = visible.iter().position(|t| txt(t, "id") == id) {
+                    let target_pos = if op == "move_task_up" {
+                        pos.saturating_sub(1)
+                    } else {
+                        (pos + 1).min(visible.len().saturating_sub(1))
+                    };
+                    if target_pos != pos {
+                        let target_id = txt(visible[target_pos], "id").to_owned();
+                        self.reorder_task_to(id, &target_id, cx);
+                    }
+                }
+            }
             "autostart" => {
                 let target = !self.autostart;
                 match desktop_env::set_autostart(target) {
@@ -1115,12 +1438,38 @@ impl Hina {
             "toggle_token_never" => {
                 self.token_never_expires = !self.token_never_expires;
             }
+            "toggle_token_all" => {
+                self.token_all_projects = !self.token_all_projects;
+            }
+            "toggle_token_proj" => {
+                if !self.token_project_ids.remove(id) {
+                    self.token_project_ids.insert(id.to_owned());
+                }
+            }
+            "toggle_token_perm" => {
+                if !self.token_permissions.remove(id) {
+                    self.token_permissions.insert(id.to_owned());
+                }
+            }
             "create_token" if !self.busy => {
                 if let Some(mut session) = self.session.clone() {
                     let kind = id.to_owned();
                     let name = self.field(6, cx).trim().to_owned();
                     let profile = txt(&self.state, "id").to_owned();
                     let never = self.token_never_expires;
+                    let all_p = self.token_all_projects;
+                    let proj_ids: Vec<String> = self.token_project_ids.iter().cloned().collect();
+                    let perms: Vec<String> = self.token_permissions.iter().cloned().collect();
+                    if !all_p && proj_ids.is_empty() {
+                        self.message = "Select at least one project or All projects".into();
+                        cx.notify();
+                        return;
+                    }
+                    if perms.is_empty() {
+                        self.message = "Select at least one permission".into();
+                        cx.notify();
+                        return;
+                    }
                     self.busy = true;
                     cx.spawn(async move |this, cx| {
                         let res = cx
@@ -1130,9 +1479,12 @@ impl Hina {
                                 let mut payload = json!({
                                     "kind": kind,
                                     "name": if name.is_empty() { kind.clone() } else { name },
-                                    "allProjects": true,
-                                    "write": true,
+                                    "allProjects": all_p,
+                                    "permissions": perms,
                                 });
+                                if !all_p {
+                                    payload["projectIds"] = json!(proj_ids);
+                                }
                                 if never {
                                     payload["neverExpires"] = json!(true);
                                 } else {
@@ -1156,6 +1508,66 @@ impl Hina {
                             }
                             cx.notify();
                         });
+                    })
+                    .detach();
+                }
+            }
+            "create_webhook" if !self.busy => {
+                if let Some(mut session) = self.session.clone() {
+                    let name = self.field(10, cx).trim().to_owned();
+                    let url_str = self.field(11, cx).trim().to_owned();
+                    let profile = txt(&self.state, "id").to_owned();
+                    if name.is_empty() || url_str.is_empty() {
+                        self.message = "Webhook name and URL required".into();
+                        cx.notify();
+                        return;
+                    }
+                    let payload = json!({
+                        "name": name,
+                        "url": url_str,
+                        "allProjects": true,
+                        "events": ["task.created", "task.updated", "task.completed", "task.deleted", "task.restored", "comment.added"]
+                    });
+                    self.busy = true;
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                session.renew(&profile)?;
+                                session.call("webhooks", &payload)
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            h.busy = false;
+                            match res {
+                                Ok(wh) => {
+                                    h.info_banner = format!(
+                                        "Webhook secret (copy now): {}",
+                                        txt(&wh, "secret")
+                                    );
+                                    h.load_account_extras(cx);
+                                }
+                                Err(e) => h.message = e,
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            "delete_webhook" if !self.busy => {
+                if let Some(mut session) = self.session.clone() {
+                    let wid = id.to_owned();
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.spawn(async move |this, cx| {
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let _ = session.renew(&profile);
+                                session.call_method("DELETE", &format!("webhooks/{wid}"), None)
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| h.load_account_extras(cx));
                     })
                     .detach();
                 }
@@ -1473,8 +1885,67 @@ impl Hina {
             "share" => {
                 self.screen = "share".into();
                 self.selected_task_id = None;
+                let me = txt(&self.state, "login");
+                let existing = rows(&self.state, "projects")
+                    .iter()
+                    .find(|p| p["id"] == self.view)
+                    .and_then(|p| p["members"].as_array())
+                    .and_then(|ms| ms.iter().find(|m| txt(m, "login") == me))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!({
+                            "color": "",
+                            "notifyCreate": true,
+                            "notifyEdit": true,
+                            "notifyDelete": true,
+                            "notifyComplete": true,
+                            "notifyComment": true,
+                            "notifyInvite": true
+                        })
+                    });
+                self.member_prefs_draft = existing;
                 let ph = self.t(110).to_owned();
                 self.fields(&[(&ph, "", false)], win, cx);
+            }
+            "toggle_member_notify" => {
+                let cur = self.member_prefs_draft[id].as_bool().unwrap_or(true);
+                self.member_prefs_draft[id] = json!(!cur);
+            }
+            "member_color" => {
+                self.member_prefs_draft["color"] = json!(id);
+            }
+            "save_member_prefs" if !self.busy => {
+                if let Some(mut session) = self.session.clone() {
+                    let pid = self.view.clone();
+                    let body = self.member_prefs_draft.clone();
+                    let profile = txt(&self.state, "id").to_owned();
+                    self.busy = true;
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                session.renew(&profile)?;
+                                session.call_method(
+                                    "PATCH",
+                                    &format!("projects/{pid}/member"),
+                                    Some(&body),
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            h.busy = false;
+                            match res {
+                                Ok(_) => {
+                                    h.info_banner = "Saved.".into();
+                                    h.sync(cx);
+                                }
+                                Err(e) => h.message = e,
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
             }
             "invite" if !self.busy => {
                 if let Some(mut session) = self.session.clone() {
@@ -1543,7 +2014,11 @@ impl Hina {
                 let pid = self.view.clone();
                 let mut s = self.state.clone();
                 if let Some(arr) = s["projects"].as_array_mut() {
-                    arr.retain(|p| p["id"] != pid && p["parent"] != pid);
+                    for p in arr.iter_mut() {
+                        if p["id"] == pid || p["parent"] == pid {
+                            p["deleted"] = json!(true);
+                        }
+                    }
                 }
                 self.save(s);
                 if let Some(mut session) = self.session.clone() {
@@ -1643,10 +2118,112 @@ impl Hina {
                     if op == "check" && t["daily"] == true && t["done"] == true {
                         return;
                     }
+                    let prev = t.clone();
+                    let was_online_recurring = op == "check"
+                        && t["daily"] == true
+                        && t["done"] != true
+                        && self.session.is_some();
                     let key = if op == "check" { "done" } else { "deleted" };
                     t[key] = json!(t[key] != true);
+                    self.last_undo =
+                        Some((txt(&prev, "title").to_owned(), prev, was_online_recurring));
                     let was_selected = self.selected_task_id.as_deref() == Some(id);
                     self.apply_and_sync(t, false, was_selected, cx);
+                }
+            }
+            "add_reminder" => {
+                let d_val = self.field(7, cx).trim().parse::<u64>().unwrap_or(0);
+                let h_val = self.field(8, cx).trim().parse::<u64>().unwrap_or(0);
+                let m_val = self.field(9, cx).trim().parse::<u64>().unwrap_or(0);
+                let mins = d_val
+                    .saturating_mul(1440)
+                    .saturating_add(h_val.saturating_mul(60))
+                    .saturating_add(m_val);
+                if mins <= 5_256_000 {
+                    let mut list: Vec<u64> = self.draft["reminders"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(V::as_u64).collect())
+                        .unwrap_or_default();
+                    if list.len() < 20 && !list.contains(&mins) {
+                        list.push(mins);
+                        list.sort_unstable();
+                        self.draft["reminders"] = json!(list);
+                        self.draft["offset"] = json!(list[0].to_string());
+                    }
+                }
+            }
+            "del_reminder" => {
+                if let Ok(target_m) = id.parse::<u64>() {
+                    let mut list: Vec<u64> = self.draft["reminders"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(V::as_u64).collect())
+                        .unwrap_or_default();
+                    list.retain(|&m| m != target_m);
+                    if list.is_empty() {
+                        if let Some(o) = self.draft.as_object_mut() {
+                            o.remove("reminders");
+                        }
+                        self.draft["offset"] = json!("");
+                    } else {
+                        self.draft["reminders"] = json!(list);
+                        self.draft["offset"] = json!(list[0].to_string());
+                    }
+                }
+            }
+            "reparent" => {
+                if id.is_empty() {
+                    if let Some(o) = self.draft.as_object_mut() {
+                        o.remove("parent");
+                    }
+                } else {
+                    self.draft["parent"] = json!(id);
+                }
+            }
+            "rec_nth" => {
+                let mut rec = self.draft["recurrence"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("monthlyMode".into(), json!("nth_weekday"));
+                if let Ok(n) = id.parse::<i8>() {
+                    rec.insert("nth".into(), json!(n));
+                }
+                rec.entry("weekday").or_insert_with(|| json!("MO"));
+                self.draft["recurrence"] = V::Object(rec);
+            }
+            "rec_nth_wd" => {
+                let mut rec = self.draft["recurrence"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                rec.insert("monthlyMode".into(), json!("nth_weekday"));
+                rec.entry("nth").or_insert_with(|| json!(1));
+                rec.insert("weekday".into(), json!(id));
+                self.draft["recurrence"] = V::Object(rec);
+            }
+            "rec_bymonth" => {
+                if let Ok(m) = id.parse::<u64>() {
+                    let mut rec = self.draft["recurrence"]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut list: Vec<u64> = rec
+                        .get("byMonth")
+                        .and_then(V::as_array)
+                        .map(|a| a.iter().filter_map(V::as_u64).collect())
+                        .unwrap_or_default();
+                    if let Some(pos) = list.iter().position(|&x| x == m) {
+                        list.remove(pos);
+                    } else {
+                        list.push(m);
+                        list.sort_unstable();
+                    }
+                    if list.is_empty() {
+                        rec.remove("byMonth");
+                    } else {
+                        rec.insert("byMonth".into(), json!(list));
+                    }
+                    self.draft["recurrence"] = V::Object(rec);
                 }
             }
             "pick" => self.draft["project"] = json!(id),
@@ -1883,12 +2460,27 @@ impl Hina {
         let online = self.session.is_some();
         let pending_count = rows(&self.state, "pending").len();
 
+        let app_icon_path = if self.local_cfg.icon_style == "round" {
+            "icons/hina-round.png"
+        } else {
+            "icons/hina-square.png"
+        };
         let mut header = row()
             .w_full()
             .pl(px(10.))
             .pr(px(2.))
             .py(px(6.))
-            .gap(px(2.))
+            .gap(px(6.))
+            .child(
+                img(app_icon_path)
+                    .size(px(26.))
+                    .rounded(px(if self.local_cfg.icon_style == "round" {
+                        13.
+                    } else {
+                        6.
+                    }))
+                    .flex_shrink_0(),
+            )
             .child(
                 div()
                     .text_size(px(22.))
@@ -1969,7 +2561,15 @@ impl Hina {
 
         let all_projects: Vec<&V> = rows(&self.state, "projects")
             .iter()
-            .filter(|p| !is_hidden_project(&self.state, p))
+            .filter(|p| {
+                !is_hidden_project(&self.state, p) && p["deleted"] != true && p["archived"] != true
+            })
+            .collect();
+        let archived_projects: Vec<&V> = rows(&self.state, "projects")
+            .iter()
+            .filter(|p| {
+                !is_hidden_project(&self.state, p) && p["deleted"] != true && p["archived"] == true
+            })
             .collect();
         let top_projects: Vec<&V> = all_projects
             .iter()
@@ -2060,6 +2660,48 @@ impl Hina {
                     .child(self.t(12).to_owned()),
             ),
         );
+
+        if !archived_projects.is_empty() {
+            menu = menu.child(
+                self.drawer_row(
+                    "toggle_archived_section",
+                    false,
+                    Some(archived_projects.len()),
+                    false,
+                    pal,
+                    cx,
+                    row()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(pal.muted))
+                        .child(if self.archived_open { "▾" } else { "▸" })
+                        .child(self.t(140).to_owned()),
+                ),
+            );
+            if self.archived_open {
+                for ap in archived_projects {
+                    let aid = txt(ap, "id");
+                    let acnt = self.nav_count(aid, now, next);
+                    let a_sel = self.screen == "list" && self.view == aid;
+                    let mut a_row = row().gap(px(6.));
+                    let aicon = txt(ap, "icon");
+                    if !aicon.is_empty() {
+                        a_row = a_row.child(emoji_span(aicon.to_owned(), 14.));
+                    }
+                    a_row = a_row.child(txt(ap, "name").to_owned());
+                    menu = menu.child(self.drawer_row(
+                        &format!("nav:{aid}"),
+                        a_sel,
+                        Some(acnt),
+                        true,
+                        pal,
+                        cx,
+                        a_row,
+                    ));
+                }
+            }
+        }
 
         // Tags section
         let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -2226,8 +2868,28 @@ impl Hina {
         }
         pane = pane.child(prios).child(swatches);
 
-        // Reminders: Days / Hours / Minutes
+        // Reminders: list chips + Days / Hours / Minutes + Add button (up to 20)
         if self.inputs.len() > 9 {
+            let rems: Vec<u64> = self.draft["reminders"]
+                .as_array()
+                .map(|a| a.iter().filter_map(V::as_u64).collect())
+                .unwrap_or_else(|| {
+                    txt(&self.draft, "offset")
+                        .parse::<u64>()
+                        .ok()
+                        .into_iter()
+                        .collect()
+                });
+            let mut rem_chips = row().flex_wrap().gap_1();
+            for m in rems {
+                rem_chips = rem_chips.child(self.btn(
+                    &format!("del_reminder:{m}"),
+                    format!("{} ×", format_reminder_mins(m)),
+                    true,
+                    pal,
+                    cx,
+                ));
+            }
             pane = pane
                 .child(
                     div()
@@ -2235,11 +2897,13 @@ impl Hina {
                         .text_color(rgb(pal.muted))
                         .child(self.t(35).to_owned()),
                 )
+                .child(rem_chips)
                 .child(
                     row()
                         .child(div().flex_1().child(Input::new(&self.inputs[7])))
                         .child(div().flex_1().child(Input::new(&self.inputs[8])))
-                        .child(div().flex_1().child(Input::new(&self.inputs[9]))),
+                        .child(div().flex_1().child(Input::new(&self.inputs[9])))
+                        .child(self.btn("add_reminder", "+", false, pal, cx)),
                 );
         }
 
@@ -2323,6 +2987,7 @@ impl Hina {
                     .unwrap_or("day_of_month");
                 pane = pane.child(
                     row()
+                        .flex_wrap()
                         .gap_1()
                         .child(self.btn(
                             "rec_monthly:day_of_month",
@@ -2337,7 +3002,76 @@ impl Hina {
                             mm == "last_day",
                             pal,
                             cx,
+                        ))
+                        .child(self.btn(
+                            "rec_monthly:nth_weekday",
+                            self.t(147).to_owned(),
+                            mm == "nth_weekday",
+                            pal,
+                            cx,
                         )),
+                );
+                if mm == "nth_weekday" {
+                    let cur_nth = self.draft["recurrence"]["nth"].as_i64().unwrap_or(1);
+                    let cur_wd = self.draft["recurrence"]["weekday"].as_str().unwrap_or("MO");
+                    let mut n_row = row().flex_wrap().gap_1();
+                    for (n, lbl) in [(1, "1"), (2, "2"), (3, "3"), (4, "4"), (-1, self.t(169))] {
+                        n_row = n_row.child(self.btn(
+                            &format!("rec_nth:{n}"),
+                            lbl.to_owned(),
+                            cur_nth == n,
+                            pal,
+                            cx,
+                        ));
+                    }
+                    let mut w_row = row().flex_wrap().gap_1();
+                    for wd in WEEKDAYS {
+                        w_row = w_row.child(self.btn(
+                            &format!("rec_nth_wd:{wd}"),
+                            *wd,
+                            cur_wd == *wd,
+                            pal,
+                            cx,
+                        ));
+                    }
+                    pane = pane.child(n_row).child(w_row);
+                }
+            }
+            if active_freq == "yearly" {
+                let months: Vec<u64> = self.draft["recurrence"]["byMonth"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(V::as_u64).collect())
+                    .unwrap_or_default();
+                let labels = if self.is_ru() {
+                    MONTH_SHORT_RU
+                } else {
+                    MONTH_SHORT_EN
+                };
+                let mut m_row = row().flex_wrap().gap_1();
+                for (idx, lbl) in labels.iter().enumerate() {
+                    let m_num = (idx + 1) as u64;
+                    m_row = m_row.child(self.btn(
+                        &format!("rec_bymonth:{m_num}"),
+                        (*lbl).to_owned(),
+                        months.contains(&m_num),
+                        pal,
+                        cx,
+                    ));
+                }
+                pane = pane
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.t(150).to_owned()),
+                    )
+                    .child(m_row);
+            }
+            if matches!(active_freq, "monthly" | "yearly") && self.inputs.len() > 17 {
+                pane = pane.child(
+                    row()
+                        .child(div().flex_1().child(Input::new(&self.inputs[16])))
+                        .child(div().flex_1().child(Input::new(&self.inputs[17]))),
                 );
             }
             if self.inputs.len() > 15 {
@@ -2403,8 +3137,22 @@ impl Hina {
                 );
         }
 
-        // Subtasks
+        // Parent / reparent selector + Subtasks
         let parent_id_str = txt(&self.draft, "parent").to_owned();
+        let my_id = txt(&self.draft, "id");
+        let my_proj = txt(&self.draft, "project");
+        let my_descs = descendant_ids(&self.state, my_id);
+        let reparent_candidates: Vec<&V> = rows(&self.state, "tasks")
+            .iter()
+            .filter(|t| {
+                let cid = txt(t, "id");
+                t["deleted"] != true
+                    && txt(t, "project") == my_proj
+                    && cid != my_id
+                    && !my_descs.iter().any(|d| d == cid)
+            })
+            .take(12)
+            .collect();
         if !parent_id_str.is_empty() {
             if let Some(par) = rows(&self.state, "tasks")
                 .iter()
@@ -2419,6 +3167,34 @@ impl Hina {
                     cx,
                 ));
             }
+        }
+        if !reparent_candidates.is_empty() || !parent_id_str.is_empty() {
+            let mut pr = row().flex_wrap().gap_1().child(self.btn(
+                "reparent:",
+                self.t(146).to_owned(),
+                parent_id_str.is_empty(),
+                pal,
+                cx,
+            ));
+            for cand in reparent_candidates {
+                let cid = txt(cand, "id");
+                let ctitle: String = txt(cand, "title").chars().take(18).collect();
+                pr = pr.child(self.btn(
+                    &format!("reparent:{cid}"),
+                    ctitle,
+                    parent_id_str == cid,
+                    pal,
+                    cx,
+                ));
+            }
+            pane = pane
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(pal.muted))
+                        .child(self.t(145).to_owned()),
+                )
+                .child(pr);
         }
         pane = pane.child(
             div()
@@ -2616,6 +3392,36 @@ impl Hina {
                             pal,
                             cx,
                         )),
+                )
+                .child(
+                    row()
+                        .child(div().w(px(90.)).text_sm().child(self.t(135).to_owned()))
+                        .child(
+                            img("icons/hina-square.png")
+                                .size(px(24.))
+                                .rounded(px(6.))
+                                .flex_shrink_0(),
+                        )
+                        .child(self.btn(
+                            "icon_style:square",
+                            self.t(136).to_owned(),
+                            self.local_cfg.icon_style != "round",
+                            pal,
+                            cx,
+                        ))
+                        .child(
+                            img("icons/hina-round.png")
+                                .size(px(24.))
+                                .rounded(px(12.))
+                                .flex_shrink_0(),
+                        )
+                        .child(self.btn(
+                            "icon_style:round",
+                            self.t(137).to_owned(),
+                            self.local_cfg.icon_style == "round",
+                            pal,
+                            cx,
+                        )),
                 ),
         );
 
@@ -2701,28 +3507,92 @@ impl Hina {
                     .mt_2()
                     .child(self.t(84).to_owned()),
             );
+            let mut scope_row = row().flex_wrap().gap_1().child(self.btn(
+                "toggle_token_all",
+                format!(
+                    "{} {}",
+                    if self.token_all_projects {
+                        "☑"
+                    } else {
+                        "☐"
+                    },
+                    self.t(120)
+                ),
+                self.token_all_projects,
+                pal,
+                cx,
+            ));
+            if !self.token_all_projects {
+                for p in rows(&self.state, "projects") {
+                    if p["deleted"] == true || p["parent"].as_str().is_some_and(|s| !s.is_empty()) {
+                        continue;
+                    }
+                    let pid = txt(p, "id");
+                    let checked = self.token_project_ids.contains(pid);
+                    scope_row = scope_row.child(self.btn(
+                        &format!("toggle_token_proj:{pid}"),
+                        format!("{} {}", if checked { "☑" } else { "☐" }, txt(p, "name")),
+                        checked,
+                        pal,
+                        cx,
+                    ));
+                }
+            }
+            let mut perm_row = row().flex_wrap().gap_1();
+            for perm in ALL_TOKEN_PERMS {
+                let checked = self.token_permissions.contains(*perm);
+                perm_row = perm_row.child(self.btn(
+                    &format!("toggle_token_perm:{perm}"),
+                    format!("{} {perm}", if checked { "☑" } else { "☐" }),
+                    checked,
+                    pal,
+                    cx,
+                ));
+            }
             if self.inputs.len() > 6 {
-                view = view.child(Input::new(&self.inputs[6])).child(
-                    row()
-                        .flex_wrap()
-                        .child(self.btn(
-                            "toggle_token_never",
-                            format!(
-                                "{} {}",
-                                if self.token_never_expires {
-                                    "☑"
-                                } else {
-                                    "☐"
-                                },
-                                self.t(121)
-                            ),
-                            self.token_never_expires,
-                            pal,
-                            cx,
-                        ))
-                        .child(self.btn("create_token:api", self.t(86).to_owned(), true, pal, cx))
-                        .child(self.btn("create_token:mcp", self.t(87).to_owned(), false, pal, cx)),
-                );
+                view = view
+                    .child(Input::new(&self.inputs[6]))
+                    .child(scope_row)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.t(156).to_owned()),
+                    )
+                    .child(perm_row)
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(self.btn(
+                                "toggle_token_never",
+                                format!(
+                                    "{} {}",
+                                    if self.token_never_expires {
+                                        "☑"
+                                    } else {
+                                        "☐"
+                                    },
+                                    self.t(121)
+                                ),
+                                self.token_never_expires,
+                                pal,
+                                cx,
+                            ))
+                            .child(self.btn(
+                                "create_token:api",
+                                self.t(86).to_owned(),
+                                true,
+                                pal,
+                                cx,
+                            ))
+                            .child(self.btn(
+                                "create_token:mcp",
+                                self.t(87).to_owned(),
+                                false,
+                                pal,
+                                cx,
+                            )),
+                    );
             }
             for g in &self.grants_list {
                 let gid = txt(g, "id");
@@ -2748,6 +3618,51 @@ impl Hina {
                             cx,
                         )),
                 );
+            }
+
+            // Outgoing webhooks CRUD
+            view = view.child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .mt_2()
+                    .child(self.t(151).to_owned()),
+            );
+            if self.inputs.len() > 11 {
+                view = view.child(
+                    row()
+                        .child(div().w(px(150.)).child(Input::new(&self.inputs[10])))
+                        .child(div().flex_1().child(Input::new(&self.inputs[11])))
+                        .child(self.btn("create_webhook", self.t(154).to_owned(), false, pal, cx)),
+                );
+            }
+            for w in &self.webhooks_list {
+                let wid = txt(w, "id");
+                view = view.child(
+                    row()
+                        .justify_between()
+                        .child(div().text_sm().child(format!(
+                            "{} · {}",
+                            txt(w, "name"),
+                            txt(w, "url")
+                        )))
+                        .child(self.btn(
+                            &format!("delete_webhook:{wid}"),
+                            self.t(155).to_owned(),
+                            false,
+                            pal,
+                            cx,
+                        )),
+                );
+            }
+
+            if self.store.local_task_count() > 0 {
+                view = view.child(row().mt_2().child(self.btn(
+                    "migrate_local",
+                    format!("{} ({})", self.t(157), self.store.local_task_count()),
+                    false,
+                    pal,
+                    cx,
+                )));
             }
         }
 
@@ -2976,6 +3891,41 @@ impl Render for Hina {
                     .child(self.btn("copy", self.t(105).to_owned(), true, pal, cx)),
             );
         }
+        if let Some((undo_title, _, _)) = &self.last_undo {
+            center = center.child(
+                row()
+                    .p_2()
+                    .rounded_xl()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .child(div().flex_1().text_sm().child(undo_title.clone()))
+                    .child(self.btn("undo_last", self.t(142).to_owned(), true, pal, cx)),
+            );
+        }
+        if self.session.is_some()
+            && !self.local_migration_dismissed
+            && self.screen == "list"
+            && self.store.local_task_count() > 0
+        {
+            let cnt = self.store.local_task_count();
+            center = center.child(
+                row()
+                    .p_2()
+                    .rounded_xl()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child(format!("{}: {cnt}", self.t(158))),
+                    )
+                    .child(self.btn("migrate_local", self.t(157).to_owned(), true, pal, cx))
+                    .child(self.btn("dismiss_local_migration", "×", false, pal, cx)),
+            );
+        }
         if !self.info_banner.is_empty() {
             center = center.child(
                 div()
@@ -3034,6 +3984,49 @@ impl Render for Hina {
                 .gap(px(6.))
                 .pb(px(84.));
 
+            if self.view == "trash" && self.search.is_empty() {
+                let trashed_projs: Vec<&V> = rows(&self.state, "projects")
+                    .iter()
+                    .filter(|p| p["deleted"] == true)
+                    .collect();
+                list = list.child(row().justify_end().child(self.btn(
+                    "purge_trash",
+                    self.t(141).to_owned(),
+                    false,
+                    pal,
+                    cx,
+                )));
+                if !trashed_projs.is_empty() {
+                    list = list.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(pal.muted))
+                            .child(self.t(143).to_owned()),
+                    );
+                    for tp in trashed_projs {
+                        let tpid = txt(tp, "id");
+                        list = list.child(
+                            row()
+                                .p_2()
+                                .rounded_xl()
+                                .bg(rgb(pal.card_bg))
+                                .border_1()
+                                .border_color(rgb(pal.border))
+                                .justify_between()
+                                .child(div().text_sm().child(txt(tp, "name").to_owned()))
+                                .child(self.btn(
+                                    &format!("restore_project:{tpid}"),
+                                    self.t(68).to_owned(),
+                                    false,
+                                    pal,
+                                    cx,
+                                )),
+                        );
+                    }
+                }
+            }
+
             if tasks.is_empty() {
                 list = list.child(
                     div()
@@ -3050,6 +4043,7 @@ impl Render for Hina {
                     "today" | "tomorrow" | "next" | "recurring" | "completed" | "trash"
                 )
                 || self.view.starts_with("tag:");
+            let mut has_children_set: HashSet<String> = HashSet::new();
             let ordered_tasks: Vec<(&V, usize)> = if is_flat_view {
                 tasks.into_iter().map(|t| (t, 0)).collect()
             } else {
@@ -3060,6 +4054,7 @@ impl Render for Hina {
                     let par = txt(t, "parent");
                     if !par.is_empty() && visible_ids.contains(par) {
                         children_map.entry(par).or_default().push(*t);
+                        has_children_set.insert(par.to_owned());
                     } else {
                         roots.push(*t);
                     }
@@ -3073,9 +4068,11 @@ impl Render for Hina {
                         continue;
                     }
                     flat_out.push((cur, depth.min(6)));
-                    if let Some(ch) = children_map.get(cid) {
-                        for c in ch.iter().rev() {
-                            stack.push((*c, depth + 1));
+                    if !self.collapsed_tasks.contains(cid) {
+                        if let Some(ch) = children_map.get(cid) {
+                            for c in ch.iter().rev() {
+                                stack.push((*c, depth + 1));
+                            }
                         }
                     }
                 }
@@ -3282,8 +4279,42 @@ impl Render for Hina {
                     .child(check_btn)
                     .child(task_body);
 
+                if has_children_set.contains(&id) {
+                    let ck = format!("toggle_task_collapse:{id}");
+                    let is_col = self.collapsed_tasks.contains(&id);
+                    card = card.child(
+                        div()
+                            .id(SharedString::from(ck.clone()))
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(rgb(pal.muted))
+                            .child(if is_col { "▸" } else { "▾" })
+                            .on_click(cx.listener(move |h, _, w, cx| h.act(&ck, w, cx))),
+                    );
+                }
+
                 if is_manual {
+                    let up_key = format!("move_task_up:{id}");
+                    let dn_key = format!("move_task_down:{id}");
                     card = card
+                        .child(
+                            div()
+                                .id(SharedString::from(up_key.clone()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child("↑")
+                                .on_click(cx.listener(move |h, _, w, cx| h.act(&up_key, w, cx))),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(dn_key.clone()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child("↓")
+                                .on_click(cx.listener(move |h, _, w, cx| h.act(&dn_key, w, cx))),
+                        )
                         .on_drag(
                             DraggedTask {
                                 id: drag_id,
@@ -3416,6 +4447,24 @@ impl Render for Hina {
                                     })),
                             );
                     }
+                    let is_arch = proj["archived"] == true;
+                    menu = menu.child(
+                        div()
+                            .id("pm-archive-proj")
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .text_sm()
+                            .hover(move |s| s.bg(rgb(pal.card_hover)))
+                            .child(if is_arch {
+                                self.t(139).to_owned()
+                            } else {
+                                self.t(138).to_owned()
+                            })
+                            .on_click(cx.listener(|h, _, w, cx| h.act("archive_project", w, cx))),
+                    );
                     for (key, lbl_id, danger) in [
                         ("edit_project", 21, false),
                         ("subproject", 19, false),
@@ -3547,7 +4596,82 @@ impl Render for Hina {
                     }
                     "import"
                 }
-                "share" => "invite",
+                "share" => {
+                    if let Some(proj) = &cur_project {
+                        let members = proj["members"].as_array().cloned().unwrap_or_default();
+                        if !members.is_empty() {
+                            form = form.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.t(159).to_owned()),
+                            );
+                            for m in members {
+                                form = form.child(div().text_sm().child(format!(
+                                    "• {} ({})",
+                                    txt(&m, "login"),
+                                    txt(&m, "role")
+                                )));
+                            }
+                            let mut nt = row().flex_wrap().gap_1();
+                            for (k, lid) in [
+                                ("notifyCreate", 160),
+                                ("notifyEdit", 161),
+                                ("notifyDelete", 155),
+                                ("notifyComplete", 162),
+                                ("notifyComment", 163),
+                                ("notifyInvite", 164),
+                            ] {
+                                let on = self.member_prefs_draft[k].as_bool().unwrap_or(true);
+                                nt = nt.child(self.btn(
+                                    &format!("toggle_member_notify:{k}"),
+                                    format!("{} {}", if on { "☑" } else { "☐" }, self.t(lid)),
+                                    on,
+                                    pal,
+                                    cx,
+                                ));
+                            }
+                            let mut ms = row().flex_wrap().gap_1();
+                            for hex in theme::COLOR_SWATCHES {
+                                let active = txt(&self.member_prefs_draft, "color") == *hex;
+                                let k = format!("member_color:{hex}");
+                                let mut dot = div()
+                                    .id(SharedString::from(k.clone()))
+                                    .w(px(20.))
+                                    .h(px(20.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .border_2()
+                                    .border_color(rgb(if active { pal.ink } else { pal.border }))
+                                    .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
+                                if let Some(c) = theme::parse_hex_color(hex) {
+                                    dot = dot.bg(rgb(c));
+                                } else {
+                                    dot = dot.bg(rgb(pal.card_bg));
+                                }
+                                ms = ms.child(dot);
+                            }
+                            form = form
+                                .child(nt)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(self.t(165).to_owned()),
+                                )
+                                .child(ms)
+                                .child(self.btn(
+                                    "save_member_prefs",
+                                    self.t(166).to_owned(),
+                                    false,
+                                    pal,
+                                    cx,
+                                ));
+                        }
+                    }
+                    "invite"
+                }
                 _ => {
                     // Project / Subproject / Edit project with full Unicode Emoji Picker & color swatches
                     let cur_icon = txt(&self.draft, "icon");
@@ -3672,7 +4796,43 @@ impl Render for Hina {
             )
             .child(sidebar)
             .child(resize_handle)
-            .child(center);
+            .child(center)
+            .on_drop(cx.listener(|h, paths: &ExternalPaths, _, cx| {
+                if h.selected_task_id.is_none() || !h.draft.is_object() {
+                    return;
+                }
+                let space = 100usize.saturating_sub(rows(&h.draft, "images").len());
+                let file_paths: Vec<std::path::PathBuf> = paths.paths().to_vec();
+                if file_paths.is_empty() || space == 0 {
+                    return;
+                }
+                let photos = h.store.1.clone();
+                let profile = txt(&h.state, "id").to_owned();
+                let task = h.draft["id"].clone();
+                h.busy = true;
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { photos.stage(&profile, file_paths, space) })
+                        .await;
+                    let _ = this.update(cx, |h, cx| {
+                        h.busy = false;
+                        if h.draft["id"] == task {
+                            match res {
+                                Ok(files) => {
+                                    let mut images = rows(&h.draft, "images").to_vec();
+                                    images.extend(files);
+                                    h.draft["images"] = json!(images);
+                                    h.message.clear();
+                                }
+                                Err(e) => h.message = e,
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }));
 
         if self.screen == "list" && self.selected_task_id.is_some() {
             layout = layout.child(self.render_detail_pane(pal, cx));

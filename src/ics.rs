@@ -956,6 +956,32 @@ where
                     "time": chosen.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
                     "offset": alarms.first().map(u32::to_string).unwrap_or_default(),
                 });
+                if let Some(tz) = due_prop
+                    .or(start_prop)
+                    .and_then(|p| p.tzid_param.as_deref())
+                    .map(str::trim)
+                    .filter(|z| {
+                        !z.is_empty()
+                            && z.len() <= 64
+                            && z.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-')
+                            })
+                    })
+                {
+                    item["zone"] = json!(tz);
+                }
+                if status == "COMPLETED" {
+                    let comp_raw = get("COMPLETED");
+                    if !comp_raw.is_empty() {
+                        if let Some((cd, ct, _)) = parse_naive_datetime_value(comp_raw) {
+                            let (h, m, sec) = ct.unwrap_or((0, 0, 0));
+                            if let Some(ndt) = cd.and_hms_opt(h, m, sec) {
+                                let utc_dt = DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
+                                item["completedAt"] = json!(utc_dt.to_rfc3339());
+                            }
+                        }
+                    }
+                }
                 if !alarms.is_empty() {
                     item["reminders"] = json!(alarms);
                 }
@@ -1000,6 +1026,29 @@ where
                             if !pu.is_empty() {
                                 parent_uid = Some(pu);
                             }
+                        }
+                    } else if k == "CATEGORIES" {
+                        let incoming = unescape_ical(value);
+                        if let Some(existing) = fields.get_mut("CATEGORIES") {
+                            let mut merged: Vec<String> = existing
+                                .value
+                                .split(',')
+                                .chain(incoming.split(','))
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            let mut seen_cat = HashSet::new();
+                            merged.retain(|c| seen_cat.insert(c.to_ascii_lowercase()));
+                            existing.value = merged.join(",");
+                        } else {
+                            fields.insert(
+                                k,
+                                PropVal {
+                                    value: incoming,
+                                    value_param: parse_param(key_raw, "VALUE"),
+                                    tzid_param: parse_param(key_raw, "TZID"),
+                                },
+                            );
                         }
                     } else {
                         fields.insert(
@@ -1183,5 +1232,15 @@ mod tests {
         assert_eq!(all_tasks[0]["id"], "p1");
         assert_eq!(all_tasks[1]["id"], "c1");
         assert_eq!(all_tasks[1]["parent"], "p1");
+    }
+
+    #[test]
+    fn merges_multiple_categories_preserves_zone_and_completed_at() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:z1\r\nSUMMARY:Done item\r\nCATEGORIES:alpha,beta\r\nCATEGORIES:beta,gamma\r\nDUE;TZID=Europe/Moscow:20261225T120000\r\nSTATUS:COMPLETED\r\nCOMPLETED:20261225T093000Z\r\nEND:VTODO\r\nEND:VCALENDAR";
+        let p = parse_with_converter(ics, to_msk).unwrap();
+        let t = &rows(&p, "tasks")[0];
+        assert_eq!(t["tags"], "alpha,beta,gamma");
+        assert_eq!(t["zone"], "Europe/Moscow");
+        assert_eq!(t["completedAt"], "2026-12-25T09:30:00+00:00");
     }
 }
