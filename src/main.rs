@@ -110,6 +110,14 @@ const ALL_TOKEN_PERMS: &[&str] = &[
     "attachments:write",
     "webhooks:manage",
 ];
+const ALL_WEBHOOK_EVENTS: &[&str] = &[
+    "task.created",
+    "task.updated",
+    "task.completed",
+    "task.deleted",
+    "task.restored",
+    "comment.added",
+];
 const MONTH_SHORT_EN: &[&str] = &[
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -186,6 +194,9 @@ struct Hina {
     resizing_sidebar: bool,
     // Persistent search input (shown only when search_open == true)
     search_input: Option<Entity<InputState>>,
+    reparent_input: Option<Entity<InputState>>,
+    reparent_query: String,
+    focus_handle: FocusHandle,
     // Dynamic inputs for active detail / modal / settings forms
     inputs: Vec<Entity<InputState>>,
     message: String,
@@ -204,6 +215,9 @@ struct Hina {
     token_all_projects: bool,
     token_project_ids: HashSet<String>,
     token_permissions: HashSet<String>,
+    wh_all_projects: bool,
+    wh_project_ids: HashSet<String>,
+    wh_events: HashSet<String>,
     member_prefs_draft: V,
     recovery_remaining: i64,
     autostart: bool,
@@ -317,6 +331,21 @@ impl Hina {
         })
         .detach();
 
+        let reparent_ph = catalog.get(lang_pref, 170).to_owned();
+        let reparent_input = cx.new(|cx| InputState::new(win, cx).placeholder(reparent_ph));
+        cx.subscribe_in(
+            &reparent_input,
+            win,
+            |this, input, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    this.reparent_query = input.read(cx).value().trim().to_lowercase();
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        let focus_handle = cx.focus_handle();
+
         let mut app = Self {
             store,
             local_cfg,
@@ -337,6 +366,9 @@ impl Hina {
             project_menu_open: false,
             resizing_sidebar: false,
             search_input: Some(search_input),
+            reparent_input: Some(reparent_input),
+            reparent_query: String::new(),
+            focus_handle,
             inputs: vec![],
             message: String::new(),
             info_banner: String::new(),
@@ -358,6 +390,9 @@ impl Hina {
                 .filter(|p| **p != "webhooks:manage")
                 .map(|p| (*p).to_owned())
                 .collect(),
+            wh_all_projects: true,
+            wh_project_ids: HashSet::new(),
+            wh_events: ALL_WEBHOOK_EVENTS.iter().map(|s| (*s).to_owned()).collect(),
             member_prefs_draft: json!({}),
             recovery_remaining: 0,
             autostart,
@@ -512,6 +547,9 @@ impl Hina {
                 match result {
                     Ok(reply) => {
                         h.message.clear();
+                        if reply["protocolVersion"].as_u64().is_some_and(|v| v > 2) {
+                            h.info_banner = h.t(171).to_owned();
+                        }
                         let mut updated = reconcile(h.state.clone(), &reply, n, p);
                         notifications::events(&mut updated, &reply, h.is_ru());
                         let next_pending = rows(&updated, "pending").len();
@@ -572,6 +610,10 @@ impl Hina {
         self.selected_task_id = Some(txt(&b, "id").to_owned());
         self.preview = None;
         self.md_preview = false;
+        self.reparent_query.clear();
+        if let Some(ri) = &self.reparent_input {
+            ri.update(cx, |s, cx| s.set_value("", win, cx));
+        }
         let total = txt(&b, "offset").parse::<u32>().ok();
         let r_days = total.map(|m| (m / 1440).to_string()).unwrap_or_default();
         let r_hours = total
@@ -1039,6 +1081,13 @@ impl Hina {
         if b["day"] != self.draft["day"] {
             b["anchorDay"] = V::Null;
         }
+        if !txt(&self.draft, "title").is_empty() && self.draft["project"] != b["project"] {
+            self.last_undo = Some((
+                txt(&self.draft, "title").to_owned(),
+                self.draft.clone(),
+                false,
+            ));
+        }
         let d_check = txt(&b, "day");
         if txt(&b, "title").is_empty()
             || ((!d_check.is_empty() || b["daily"] == true)
@@ -1223,6 +1272,30 @@ impl Hina {
                     }
                 }
                 self.save(s);
+                if let Some(mut session) = self.session.clone() {
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                session.renew(&profile)?;
+                                session.call_method(
+                                    "POST",
+                                    &format!("projects/{pid}/restore"),
+                                    Some(&json!({})),
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            match res {
+                                Ok(_) => h.sync(cx),
+                                Err(e) => h.message = e,
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
             }
             "purge_trash" => {
                 let mut s = self.state.clone();
@@ -1512,22 +1585,51 @@ impl Hina {
                     .detach();
                 }
             }
+            "toggle_wh_all" => {
+                self.wh_all_projects = !self.wh_all_projects;
+            }
+            "toggle_wh_proj" => {
+                if !self.wh_project_ids.remove(id) {
+                    self.wh_project_ids.insert(id.to_owned());
+                }
+            }
+            "toggle_wh_event" => {
+                if !self.wh_events.remove(id) {
+                    self.wh_events.insert(id.to_owned());
+                }
+            }
             "create_webhook" if !self.busy => {
                 if let Some(mut session) = self.session.clone() {
                     let name = self.field(10, cx).trim().to_owned();
                     let url_str = self.field(11, cx).trim().to_owned();
                     let profile = txt(&self.state, "id").to_owned();
+                    let all_p = self.wh_all_projects;
+                    let proj_ids: Vec<String> = self.wh_project_ids.iter().cloned().collect();
+                    let events: Vec<String> = self.wh_events.iter().cloned().collect();
                     if name.is_empty() || url_str.is_empty() {
                         self.message = "Webhook name and URL required".into();
                         cx.notify();
                         return;
                     }
-                    let payload = json!({
+                    if !all_p && proj_ids.is_empty() {
+                        self.message = "Select at least one project or All projects".into();
+                        cx.notify();
+                        return;
+                    }
+                    if events.is_empty() {
+                        self.message = "Select at least one event".into();
+                        cx.notify();
+                        return;
+                    }
+                    let mut payload = json!({
                         "name": name,
                         "url": url_str,
-                        "allProjects": true,
-                        "events": ["task.created", "task.updated", "task.completed", "task.deleted", "task.restored", "comment.added"]
+                        "allProjects": all_p,
+                        "events": events,
                     });
+                    if !all_p {
+                        payload["projectIds"] = json!(proj_ids);
+                    }
                     self.busy = true;
                     cx.spawn(async move |this, cx| {
                         let res = cx
@@ -3142,6 +3244,7 @@ impl Hina {
         let my_id = txt(&self.draft, "id");
         let my_proj = txt(&self.draft, "project");
         let my_descs = descendant_ids(&self.state, my_id);
+        let rq = &self.reparent_query;
         let reparent_candidates: Vec<&V> = rows(&self.state, "tasks")
             .iter()
             .filter(|t| {
@@ -3150,8 +3253,9 @@ impl Hina {
                     && txt(t, "project") == my_proj
                     && cid != my_id
                     && !my_descs.iter().any(|d| d == cid)
+                    && (rq.is_empty() || txt(t, "title").to_lowercase().contains(rq))
             })
-            .take(12)
+            .take(30)
             .collect();
         if !parent_id_str.is_empty() {
             if let Some(par) = rows(&self.state, "tasks")
@@ -3168,7 +3272,7 @@ impl Hina {
                 ));
             }
         }
-        if !reparent_candidates.is_empty() || !parent_id_str.is_empty() {
+        if !reparent_candidates.is_empty() || !parent_id_str.is_empty() || !rq.is_empty() {
             let mut pr = row().flex_wrap().gap_1().child(self.btn(
                 "reparent:",
                 self.t(146).to_owned(),
@@ -3187,14 +3291,16 @@ impl Hina {
                     cx,
                 ));
             }
-            pane = pane
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(pal.muted))
-                        .child(self.t(145).to_owned()),
-                )
-                .child(pr);
+            pane = pane.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.t(145).to_owned()),
+            );
+            if let Some(ri) = &self.reparent_input {
+                pane = pane.child(Input::new(ri));
+            }
+            pane = pane.child(pr);
         }
         pane = pane.child(
             div()
@@ -3627,13 +3733,66 @@ impl Hina {
                     .mt_2()
                     .child(self.t(151).to_owned()),
             );
+            let mut wh_scope = row().flex_wrap().gap_1().child(self.btn(
+                "toggle_wh_all",
+                format!(
+                    "{} {}",
+                    if self.wh_all_projects { "☑" } else { "☐" },
+                    self.t(120)
+                ),
+                self.wh_all_projects,
+                pal,
+                cx,
+            ));
+            if !self.wh_all_projects {
+                for p in rows(&self.state, "projects") {
+                    if p["deleted"] == true || p["parent"].as_str().is_some_and(|s| !s.is_empty()) {
+                        continue;
+                    }
+                    let pid = txt(p, "id");
+                    let checked = self.wh_project_ids.contains(pid);
+                    wh_scope = wh_scope.child(self.btn(
+                        &format!("toggle_wh_proj:{pid}"),
+                        format!("{} {}", if checked { "☑" } else { "☐" }, txt(p, "name")),
+                        checked,
+                        pal,
+                        cx,
+                    ));
+                }
+            }
+            let mut wh_ev = row().flex_wrap().gap_1();
+            for ev in ALL_WEBHOOK_EVENTS {
+                let checked = self.wh_events.contains(*ev);
+                wh_ev = wh_ev.child(self.btn(
+                    &format!("toggle_wh_event:{ev}"),
+                    format!("{} {ev}", if checked { "☑" } else { "☐" }),
+                    checked,
+                    pal,
+                    cx,
+                ));
+            }
             if self.inputs.len() > 11 {
-                view = view.child(
-                    row()
-                        .child(div().w(px(150.)).child(Input::new(&self.inputs[10])))
-                        .child(div().flex_1().child(Input::new(&self.inputs[11])))
-                        .child(self.btn("create_webhook", self.t(154).to_owned(), false, pal, cx)),
-                );
+                view = view
+                    .child(wh_scope)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.t(172).to_owned()),
+                    )
+                    .child(wh_ev)
+                    .child(
+                        row()
+                            .child(div().w(px(150.)).child(Input::new(&self.inputs[10])))
+                            .child(div().flex_1().child(Input::new(&self.inputs[11])))
+                            .child(self.btn(
+                                "create_webhook",
+                                self.t(154).to_owned(),
+                                false,
+                                pal,
+                                cx,
+                            )),
+                    );
             }
             for w in &self.webhooks_list {
                 let wid = txt(w, "id");
@@ -4768,6 +4927,23 @@ impl Render for Hina {
 
         let mut layout = div()
             .id("root-layout")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|h, ev: &KeyDownEvent, win, cx| {
+                if ev.keystroke.modifiers.alt && h.screen == "list" {
+                    let sort_mode = h.state["preferences"]["sortMode"]
+                        .as_str()
+                        .unwrap_or("manual");
+                    if sort_mode == "manual" {
+                        if let Some(tid) = h.selected_task_id.clone() {
+                            match ev.keystroke.key.as_str() {
+                                "up" => h.act(&format!("move_task_up:{tid}"), win, cx),
+                                "down" => h.act(&format!("move_task_down:{tid}"), win, cx),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }))
             .font_family("Roboto")
             .flex()
             .flex_row()
