@@ -3,6 +3,7 @@
 - Closing the last window exits the process so no tray or hidden worker persists.
 - Key online profiles by `serverId|accountId` and verify cryptographic server identity (`POST /api/v1/identity/verify`) before sending tokens to a new server domain.
 - Never pass user file, SMB, or NFS paths through a shell when launching `xdg-open` or reading clipboard images.
+- Keep CalDAV import strictly one-time and read-only; never persist CalDAV server URLs, usernames, or passwords.
 
 ## Compatibility Workarounds
 

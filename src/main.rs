@@ -1,3 +1,4 @@
+mod caldav;
 mod desktop_env;
 mod emoji;
 mod fonts;
@@ -129,6 +130,7 @@ struct Hina {
     preview: Option<std::sync::Arc<gpui::Image>>,
     sessions_list: Vec<V>,
     grants_list: Vec<V>,
+    token_never_expires: bool,
     recovery_remaining: i64,
     autostart: bool,
     quick_add_mode: bool,
@@ -269,6 +271,7 @@ impl Hina {
             preview: None,
             sessions_list: Vec::new(),
             grants_list: Vec::new(),
+            token_never_expires: false,
             recovery_remaining: 0,
             autostart,
             quick_add_mode,
@@ -401,6 +404,7 @@ impl Hina {
         let photos = self.store.1.clone();
         let n = batch(&state).len();
         let p = rows(&state, "create").len();
+        let prev_pending = rows(&state, "pending").len();
         cx.spawn(async move |this, cx| {
             let profile = txt(&state, "id").to_owned();
             let (result, session) = cx
@@ -423,7 +427,17 @@ impl Hina {
                         h.message.clear();
                         let mut updated = reconcile(h.state.clone(), &reply, n, p);
                         notifications::events(&mut updated, &reply, h.is_ru());
-                        h.save(updated);
+                        let next_pending = rows(&updated, "pending").len();
+                        let next_create = rows(&updated, "create").len();
+                        let progressed = next_pending < prev_pending || next_create < p;
+                        let blocked_empty = rows(&reply, "blocked").is_empty();
+                        if h.save(updated)
+                            && progressed
+                            && blocked_empty
+                            && (next_pending > 0 || next_create > 0)
+                        {
+                            h.sync(cx);
+                        }
                     }
                     Err(e) if e == "HTTP 401" => h.message = h.t(106).to_owned(),
                     Err(e) => h.message = e,
@@ -1081,27 +1095,33 @@ impl Hina {
                         .detach();
                 }
             }
+            "toggle_token_never" => {
+                self.token_never_expires = !self.token_never_expires;
+            }
             "create_token" if !self.busy => {
                 if let Some(mut session) = self.session.clone() {
                     let kind = id.to_owned();
                     let name = self.field(6, cx).trim().to_owned();
                     let profile = txt(&self.state, "id").to_owned();
+                    let never = self.token_never_expires;
                     self.busy = true;
                     cx.spawn(async move |this, cx| {
                         let res = cx
                             .background_executor()
                             .spawn(async move {
                                 session.renew(&profile)?;
-                                session.call(
-                                    "grants",
-                                    &json!({
-                                        "kind": kind,
-                                        "name": if name.is_empty() { kind.clone() } else { name },
-                                        "allProjects": true,
-                                        "write": true,
-                                        "expiresInDays": 90
-                                    }),
-                                )
+                                let mut payload = json!({
+                                    "kind": kind,
+                                    "name": if name.is_empty() { kind.clone() } else { name },
+                                    "allProjects": true,
+                                    "write": true,
+                                });
+                                if never {
+                                    payload["neverExpires"] = json!(true);
+                                } else {
+                                    payload["expiresInDays"] = json!(90);
+                                }
+                                session.call("grants", &payload)
                             })
                             .await;
                         let _ = this.update(cx, |h, cx| {
@@ -1355,11 +1375,73 @@ impl Hina {
                 })
                 .detach();
             }
+            "caldav" if !self.busy => {
+                self.screen = "caldav".into();
+                self.selected_task_id = None;
+                self.message.clear();
+                let u_ph = self.t(123).to_owned();
+                let user_ph = self.t(124).to_owned();
+                let pw_ph = self.t(74).to_owned();
+                self.fields(
+                    &[
+                        (&u_ph, "", false),
+                        (&user_ph, "", false),
+                        (&pw_ph, "", true),
+                    ],
+                    win,
+                    cx,
+                );
+            }
+            "caldav_fetch" if !self.busy => {
+                let url = self.field(0, cx).trim().to_owned();
+                let user = self.field(1, cx).trim().to_owned();
+                let pass = self.field(2, cx);
+                // Clear password field immediately so secrets do not remain visible in the UI.
+                if let Some(pw_inp) = self.inputs.get(2) {
+                    pw_inp.update(cx, |s, cx| s.set_value("", win, cx));
+                }
+                let profile = self.state["id"].clone();
+                self.busy = true;
+                self.message.clear();
+                cx.spawn(async move |this, cx| {
+                    let preview = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let res = caldav::fetch_preview(&url, &user, &pass);
+                            drop(pass);
+                            res
+                        })
+                        .await;
+                    let _ = this.update(cx, |h, cx| {
+                        h.busy = false;
+                        if profile != h.state["id"] {
+                            return;
+                        }
+                        match preview {
+                            Ok(p) => {
+                                h.inputs.clear();
+                                h.draft = p;
+                                h.screen = "preview".into();
+                            }
+                            Err(e) => h.message = e,
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             "import" => {
                 let mut s = self.state.clone();
-                ics::include(&mut s, &self.draft);
+                let banner = if txt(&self.draft, "source") == "caldav" {
+                    let (ap, at) = caldav::include_grouped(&mut s, &self.draft);
+                    format!("{}: {at} ({}: {ap})", self.t(134), self.t(132))
+                } else {
+                    ics::include(&mut s, &self.draft);
+                    self.t(134).to_owned()
+                };
                 if self.save(s) {
                     self.back();
+                    self.info_banner = banner;
                     self.view = "inbox".into();
                     self.sync(cx);
                 }
@@ -2562,12 +2644,33 @@ impl Hina {
             if self.inputs.len() > 6 {
                 view = view.child(Input::new(&self.inputs[6])).child(
                     row()
+                        .flex_wrap()
+                        .child(self.btn(
+                            "toggle_token_never",
+                            format!(
+                                "{} {}",
+                                if self.token_never_expires {
+                                    "☑"
+                                } else {
+                                    "☐"
+                                },
+                                self.t(121)
+                            ),
+                            self.token_never_expires,
+                            pal,
+                            cx,
+                        ))
                         .child(self.btn("create_token:api", self.t(86).to_owned(), true, pal, cx))
                         .child(self.btn("create_token:mcp", self.t(87).to_owned(), false, pal, cx)),
                 );
             }
             for g in &self.grants_list {
                 let gid = txt(g, "id");
+                let exp = if txt(g, "expires").is_empty() {
+                    self.t(121).to_owned()
+                } else {
+                    txt(g, "expires").to_owned()
+                };
                 view = view.child(
                     row()
                         .justify_between()
@@ -2575,7 +2678,7 @@ impl Hina {
                             "{} [{}] · {}",
                             txt(g, "name"),
                             txt(g, "kind"),
-                            txt(g, "expires")
+                            exp
                         )))
                         .child(self.btn(
                             &format!("revoke_grant:{gid}"),
@@ -2671,7 +2774,8 @@ impl Hina {
                         pal,
                         cx,
                     ))
-                    .child(self.btn("ics", self.t(101).to_owned(), false, pal, cx)),
+                    .child(self.btn("ics", self.t(101).to_owned(), false, pal, cx))
+                    .child(self.btn("caldav", self.t(122).to_owned(), false, pal, cx)),
             )
             .child(
                 div()
@@ -2706,7 +2810,15 @@ impl Render for Hina {
             "subproject" => (None, self.t(19).trim_start_matches("+ ").to_owned()),
             "edit_project" => (None, self.t(21).to_owned()),
             "share" => (None, self.t(20).to_owned()),
-            "preview" => (None, "ICS".into()),
+            "preview" => (
+                None,
+                if txt(&self.draft, "source") == "caldav" {
+                    "CalDAV".into()
+                } else {
+                    "ICS".into()
+                },
+            ),
+            "caldav" => (None, self.t(122).to_owned()),
             _ => self.nav_parts(&self.view),
         };
 
@@ -3239,19 +3351,90 @@ impl Render for Hina {
                 form = form.child(Input::new(f));
             }
             let submit = match self.screen.as_str() {
+                "caldav" => {
+                    form = form.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(pal.muted))
+                            .child(self.t(125).to_owned()),
+                    );
+                    "caldav_fetch"
+                }
                 "preview" => {
-                    form = form.child(format!(
-                        "ICS · {} tasks (skipped: {})",
-                        rows(&self.draft, "tasks").len(),
-                        self.draft["skipped"]
-                    ));
+                    let is_dav = txt(&self.draft, "source") == "caldav";
+                    let dups = caldav::count_duplicates(&self.state, &self.draft);
+                    let total_tasks = rows(&self.draft, "tasks").len();
+                    let new_tasks = total_tasks.saturating_sub(dups);
+                    let total_subs: usize = rows(&self.draft, "tasks")
+                        .iter()
+                        .map(|t| t["subtasks"].as_array().map_or(0, Vec::len))
+                        .sum();
+                    let skipped = self.draft["skipped"].as_u64().unwrap_or(0);
+                    form = form.child(div().font_weight(FontWeight::BOLD).child(format!(
+                        "{} · {}: {new_tasks} · {}: {total_subs} · {}: {dups} · {}: {skipped}",
+                        if is_dav { "CalDAV" } else { "ICS" },
+                        self.t(127),
+                        self.t(128),
+                        self.t(129),
+                        self.t(130),
+                    )));
+                    if is_dav {
+                        let lists = rows(&self.draft, "lists");
+                        if lists.is_empty() {
+                            form = form.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.t(133).to_owned()),
+                            );
+                        } else {
+                            form = form.child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.t(132).to_owned()),
+                            );
+                            for l in lists {
+                                form = form.child(div().text_sm().child(format!(
+                                    "• {} — {}: {} / {}: {} / {}: {}",
+                                    txt(l, "name"),
+                                    self.t(127),
+                                    rows(l, "tasks").len(),
+                                    self.t(128),
+                                    l["subtasks"].as_u64().unwrap_or(0),
+                                    self.t(7),
+                                    l["done"].as_u64().unwrap_or(0),
+                                )));
+                            }
+                        }
+                    }
+                    let warns = rows(&self.draft, "warnings");
+                    if !warns.is_empty() {
+                        form = form.child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.accent))
+                                .child(self.t(131).to_owned()),
+                        );
+                        for w in warns.iter().take(12) {
+                            if let Some(ws) = w.as_str() {
+                                form = form.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(format!("⚠ {ws}")),
+                                );
+                            }
+                        }
+                    }
                     for task in rows(&self.draft, "tasks").iter().take(15) {
-                        form = form.child(format!(
+                        form = form.child(div().text_sm().child(format!(
                             "{} {}  {}",
                             txt(task, "day"),
                             txt(task, "time"),
                             txt(task, "title")
-                        ));
+                        )));
                     }
                     "import"
                 }
@@ -3317,8 +3500,12 @@ impl Render for Hina {
                     "create_project"
                 }
             };
-            center =
-                center.child(form.child(self.btn(submit, self.t(112).to_owned(), true, pal, cx)));
+            let submit_label = if submit == "caldav_fetch" {
+                self.t(126).to_owned()
+            } else {
+                self.t(112).to_owned()
+            };
+            center = center.child(form.child(self.btn(submit, submit_label, true, pal, cx)));
         }
 
         let resizing = self.resizing_sidebar;

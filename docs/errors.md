@@ -10,3 +10,4 @@
 | `HINA-DESK06` | ICS calendar import parse or file size limit error |
 | `HINA-DESK07` | External URL or local/SMB/NFS resource open failure |
 | `HINA-DESK08` | Autostart desktop entry write or removal failure |
+| `HINA-DESK09` | CalDAV discovery, authentication, or task import error |
