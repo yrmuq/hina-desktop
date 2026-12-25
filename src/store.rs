@@ -129,6 +129,46 @@ pub fn is_hidden_project(s: &V, p: &V) -> bool {
     matches!(name, "inbox" | "date") || id == bound(s, "inbox") || id == bound(s, "date")
 }
 
+pub fn deleted_ancestor_ids(s: &V) -> std::collections::HashSet<&str> {
+    let tasks = rows(s, "tasks");
+    let by_id: std::collections::HashMap<&str, &V> =
+        tasks.iter().map(|row| (txt(row, "id"), row)).collect();
+    let mut cache: std::collections::HashMap<&str, bool> =
+        std::collections::HashMap::with_capacity(tasks.len());
+    let mut out = std::collections::HashSet::new();
+    for t in tasks {
+        let tid = txt(t, "id");
+        let mut chain = Vec::new();
+        let mut cur = txt(t, "parent");
+        let mut is_del = false;
+        for _ in 0..64 {
+            if cur.is_empty() {
+                break;
+            }
+            if let Some(&cached) = cache.get(cur) {
+                is_del = cached;
+                break;
+            }
+            let Some(p) = by_id.get(cur) else {
+                break;
+            };
+            if p["deleted"] == true {
+                is_del = true;
+                break;
+            }
+            chain.push(cur);
+            cur = txt(p, "parent");
+        }
+        for c in chain {
+            cache.insert(c, is_del);
+        }
+        if is_del {
+            out.insert(tid);
+        }
+    }
+    out
+}
+
 pub fn has_deleted_ancestor(s: &V, t: &V) -> bool {
     let by_id: std::collections::HashMap<&str, &V> = rows(s, "tasks")
         .iter()
@@ -279,9 +319,19 @@ pub fn route(s: &V, b: &mut V) {
     }
 }
 
-pub fn matches_view(s: &V, t: &V, view: &str, now: &str, next: &str) -> bool {
-    if t["deleted"] == true || has_deleted_ancestor(s, t) {
-        return view == "trash" && (t["deleted"] == true || has_deleted_ancestor(s, t));
+pub fn matches_view_indexed(
+    t: &V,
+    view: &str,
+    now: &str,
+    next: &str,
+    del_anc: &std::collections::HashSet<&str>,
+    inbox_id: &str,
+    date_id: &str,
+    visible_done_projs: &std::collections::HashSet<&str>,
+) -> bool {
+    let _ = date_id;
+    if t["deleted"] == true || del_anc.contains(txt(t, "id")) {
+        return view == "trash";
     }
     if let Some(tag) = view.strip_prefix("tag:") {
         if t["done"] == true {
@@ -297,23 +347,39 @@ pub fn matches_view(s: &V, t: &V, view: &str, now: &str, next: &str) -> bool {
             // User rule 5C: completed recurring tasks go straight to Completed.
             return false;
         }
-        if t["project"] == view {
-            return rows(s, "projects")
-                .iter()
-                .any(|p| p["id"] == view && (p["shared"] == true || p["showCompleted"] == true));
-        }
-        return false;
+        return txt(t, "project") == view && visible_done_projs.contains(view);
     }
     let due = txt(t, "day");
     match view {
-        "inbox" => t["project"] == bound(s, "inbox"),
+        "inbox" => txt(t, "project") == inbox_id,
         "today" => !due.is_empty() && due <= now,
         "tomorrow" => due == next,
         "next" => !due.is_empty() && due >= next,
         "recurring" => t["daily"] == true,
         "completed" | "trash" => false,
-        _ => t["project"] == view,
+        _ => txt(t, "project") == view,
     }
+}
+
+pub fn matches_view(s: &V, t: &V, view: &str, now: &str, next: &str) -> bool {
+    let del_anc = deleted_ancestor_ids(s);
+    let inbox_id = bound(s, "inbox");
+    let date_id = bound(s, "date");
+    let visible_done_projs: std::collections::HashSet<&str> = rows(s, "projects")
+        .iter()
+        .filter(|p| p["shared"] == true || p["showCompleted"] == true)
+        .map(|p| txt(p, "id"))
+        .collect();
+    matches_view_indexed(
+        t,
+        view,
+        now,
+        next,
+        &del_anc,
+        &inbox_id,
+        &date_id,
+        &visible_done_projs,
+    )
 }
 
 pub fn count(t: &V, today: &str) -> String {
@@ -1194,10 +1260,21 @@ pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
     let drained_count = n.min(pending.len());
     pending.drain(..drained_count);
     // Keep newer edits added while sync was in flight; blocked IDs apply only to the failed batch.
-
-    for c in pending {
-        tasks.retain(|t| t["id"] != c["body"]["id"]);
-        tasks.insert(0, c["body"].clone());
+    if !pending.is_empty() {
+        let mut latest_pending: Vec<V> = Vec::with_capacity(pending.len());
+        let mut pending_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(pending.len());
+        for c in pending.iter().rev() {
+            let id = txt(&c["body"], "id").to_owned();
+            if pending_ids.insert(id) {
+                latest_pending.push(c["body"].clone());
+            }
+        }
+        tasks.retain(|t| !pending_ids.contains(txt(t, "id")));
+        let mut merged = Vec::with_capacity(latest_pending.len() + tasks.len());
+        merged.extend(latest_pending);
+        merged.extend(tasks);
+        tasks = merged;
     }
     let create = s["create"].as_array_mut().unwrap();
     create.drain(..p.min(create.len()));

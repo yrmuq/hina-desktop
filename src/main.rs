@@ -207,6 +207,13 @@ struct Hina {
     last_undo: Option<(String, V, bool)>,
     local_migration_dismissed: bool,
     busy: bool,
+    caldav_busy: bool,
+    caldav_stage: String,
+    caldav_progress: Option<(usize, usize)>,
+    caldav_tick: usize,
+    caldav_started: Option<std::time::Instant>,
+    caldav_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    task_render_limit: usize,
     session: Option<Session>,
     seed: String,
     search: String,
@@ -428,6 +435,13 @@ impl Hina {
             last_undo: None,
             local_migration_dismissed: false,
             busy: false,
+            caldav_busy: false,
+            caldav_stage: String::new(),
+            caldav_progress: None,
+            caldav_tick: 0,
+            caldav_started: None,
+            caldav_cancel: None,
+            task_render_limit: 200,
             session: None,
             seed: String::new(),
             search: String::new(),
@@ -479,6 +493,8 @@ impl Hina {
     }
 
     fn reset_account_ui_state(&mut self) {
+        self.cancel_caldav();
+        self.task_render_limit = 200;
         self.last_cursor = -1;
         self.server_info.clear();
         self.user_color.clear();
@@ -960,7 +976,40 @@ impl Hina {
         .detach();
     }
 
+    fn cancel_caldav(&mut self) {
+        if let Some(flag) = self.caldav_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.caldav_busy = false;
+        self.caldav_stage.clear();
+        self.caldav_progress = None;
+        self.caldav_started = None;
+    }
+
+    fn format_dav_progress(&self, p: caldav::DavProgress) -> (String, Option<(usize, usize)>) {
+        match p {
+            caldav::DavProgress::Connecting { endpoint } => {
+                (format!("{} ({endpoint})", self.t(191)), None)
+            }
+            caldav::DavProgress::FindingHome => (self.t(192).to_owned(), None),
+            caldav::DavProgress::ListingCollections => (self.t(193).to_owned(), None),
+            caldav::DavProgress::FetchingList { index, total, name } => (
+                format!("{} {index} {} {total}: {name}", self.t(194), self.t(199)),
+                Some((index, total.max(1))),
+            ),
+            caldav::DavProgress::ParsingList { index, total, name } => (
+                format!("{} {index} {} {total}: {name}", self.t(195), self.t(199)),
+                Some((index, total.max(1))),
+            ),
+            caldav::DavProgress::LinkingSubtasks { total_lists } => (
+                format!("{} ({total_lists})", self.t(196)),
+                Some((total_lists.max(1), total_lists.max(1))),
+            ),
+        }
+    }
+
     fn back(&mut self) {
+        self.cancel_caldav();
         self.preview = None;
         self.screen = "list".into();
         self.selected_task_id = None;
@@ -986,9 +1035,28 @@ impl Hina {
         }
         let now = day(0);
         let next = day(1);
+        let del_anc = deleted_ancestor_ids(&self.state);
+        let inbox_id = bound(&self.state, "inbox");
+        let date_id = bound(&self.state, "date");
+        let visible_done_projs: HashSet<&str> = rows(&self.state, "projects")
+            .iter()
+            .filter(|p| p["shared"] == true || p["showCompleted"] == true)
+            .map(|p| txt(p, "id"))
+            .collect();
         let mut visible: Vec<V> = rows(&self.state, "tasks")
             .iter()
-            .filter(|t| matches_view(&self.state, t, &self.view, &now, &next))
+            .filter(|t| {
+                matches_view_indexed(
+                    t,
+                    &self.view,
+                    &now,
+                    &next,
+                    &del_anc,
+                    &inbox_id,
+                    &date_id,
+                    &visible_done_projs,
+                )
+            })
             .cloned()
             .collect();
         visible.sort_by(|a, b| {
@@ -1276,6 +1344,7 @@ impl Hina {
                 self.view = id.to_owned();
                 self.screen = "list".into();
                 self.selected_task_id = None;
+                self.task_render_limit = 200;
                 self.search_open = false;
                 self.search.clear();
                 if let Some(si) = &self.search_input {
@@ -1290,9 +1359,13 @@ impl Hina {
             "close_search" => {
                 self.search_open = false;
                 self.search.clear();
+                self.task_render_limit = 200;
                 if let Some(si) = &self.search_input {
                     si.update(cx, |s, cx| s.set_value("", win, cx));
                 }
+            }
+            "show_more_tasks" => {
+                self.task_render_limit = self.task_render_limit.saturating_add(200);
             }
             "toggle_sort_menu" => {
                 self.sort_menu_open = !self.sort_menu_open;
@@ -2240,7 +2313,8 @@ impl Hina {
                 })
                 .detach();
             }
-            "caldav" if !self.busy => {
+            "caldav" => {
+                self.cancel_caldav();
                 self.screen = "caldav".into();
                 self.selected_task_id = None;
                 self.message.clear();
@@ -2257,7 +2331,11 @@ impl Hina {
                     cx,
                 );
             }
-            "caldav_fetch" if !self.busy => {
+            "caldav_cancel" => {
+                self.cancel_caldav();
+                self.message.clear();
+            }
+            "caldav_fetch" if !self.caldav_busy => {
                 let url = self.field(0, cx).trim().to_owned();
                 let user = self.field(1, cx).trim().to_owned();
                 let pass = self.field(2, cx);
@@ -2266,49 +2344,113 @@ impl Hina {
                     pw_inp.update(cx, |s, cx| s.set_value("", win, cx));
                 }
                 let profile = self.state["id"].clone();
-                self.busy = true;
+                let (tx, rx) = std::sync::mpsc::channel::<caldav::DavProgress>();
+                let (res_tx, res_rx) = std::sync::mpsc::channel::<Result<V, String>>();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel_bg = cancel.clone();
+                self.caldav_busy = true;
+                self.caldav_stage = self.t(191).to_owned();
+                self.caldav_progress = None;
+                self.caldav_tick = 0;
+                self.caldav_started = Some(std::time::Instant::now());
+                self.caldav_cancel = Some(cancel.clone());
                 self.message.clear();
+                std::thread::spawn(move || {
+                    let res = caldav::fetch_preview_with_progress(
+                        &url,
+                        &user,
+                        &pass,
+                        Some(cancel_bg.as_ref()),
+                        move |p| {
+                            let _ = tx.send(p);
+                        },
+                    );
+                    drop(pass);
+                    let _ = res_tx.send(res);
+                });
                 cx.spawn(async move |this, cx| {
-                    let preview = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let res = caldav::fetch_preview(&url, &user, &pass);
-                            drop(pass);
-                            res
-                        })
-                        .await;
-                    let _ = this.update(cx, |h, cx| {
-                        h.busy = false;
-                        if profile != h.state["id"] {
-                            return;
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(160))
+                            .await;
+                        let mut drained = Vec::new();
+                        while let Ok(p) = rx.try_recv() {
+                            drained.push(p);
                         }
-                        match preview {
-                            Ok(p) => {
-                                h.inputs.clear();
-                                h.draft = p;
-                                h.screen = "preview".into();
+                        let finished = match res_rx.try_recv() {
+                            Ok(r) => Some(r),
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                Some(Err("HINA-DESK09 CalDAV worker stopped unexpectedly".into()))
                             }
-                            Err(e) => h.message = e,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                        };
+                        let keep_going = this
+                            .update(cx, |h, cx| {
+                                if !h.caldav_busy
+                                    || !h
+                                        .caldav_cancel
+                                        .as_ref()
+                                        .is_some_and(|c| std::sync::Arc::ptr_eq(c, &cancel))
+                                {
+                                    return false;
+                                }
+                                for p in drained {
+                                    let (label, prog) = h.format_dav_progress(p);
+                                    h.caldav_stage = label;
+                                    h.caldav_progress = prog;
+                                }
+                                h.caldav_tick = h.caldav_tick.wrapping_add(1);
+                                if let Some(preview) = finished {
+                                    h.caldav_busy = false;
+                                    h.caldav_cancel = None;
+                                    h.caldav_started = None;
+                                    h.caldav_progress = None;
+                                    h.caldav_stage.clear();
+                                    if profile == h.state["id"] && h.screen == "caldav" {
+                                        match preview {
+                                            Ok(p) => {
+                                                h.inputs.clear();
+                                                h.draft = p;
+                                                h.screen = "preview".into();
+                                            }
+                                            Err(e) if e == "cancelled" => {
+                                                h.message.clear();
+                                            }
+                                            Err(e) => h.message = e,
+                                        }
+                                    }
+                                    cx.notify();
+                                    return false;
+                                }
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
                         }
-                        cx.notify();
-                    });
+                    }
                 })
                 .detach();
             }
             "import" => {
                 let mut s = self.state.clone();
-                let banner = if txt(&self.draft, "source") == "caldav" {
-                    let (ap, at) = caldav::include_grouped(&mut s, &self.draft);
+                let preview_draft = std::mem::take(&mut self.draft);
+                let banner = if txt(&preview_draft, "source") == "caldav" {
+                    let (ap, at) = caldav::include_grouped(&mut s, &preview_draft);
                     format!("{}: {at} ({}: {ap})", self.t(134), self.t(132))
                 } else {
-                    ics::include(&mut s, &self.draft);
+                    ics::include(&mut s, &preview_draft);
                     self.t(134).to_owned()
                 };
                 if self.save(s) {
+                    self.task_render_limit = 200;
                     self.back();
                     self.info_banner = banner;
                     self.view = "inbox".into();
                     self.sync(cx);
+                } else {
+                    self.draft = preview_draft;
                 }
             }
             "copy" if !rows(&self.state, "drafts").is_empty() => {
@@ -3003,17 +3145,70 @@ impl Hina {
         el
     }
 
-    fn nav_count(&self, view: &str, now: &str, next: &str) -> usize {
-        rows(&self.state, "tasks")
-            .iter()
-            .filter(|t| matches_view(&self.state, t, view, now, next))
-            .count()
-    }
-
     fn render_sidebar(&self, pal: Palette, now: &str, next: &str, cx: &Context<Self>) -> Div {
         let width = self.local_cfg.sidebar_width.clamp(190., 420.);
         let online = self.session.is_some();
         let pending_count = rows(&self.state, "pending").len();
+
+        // Single O(N) pass for all sidebar view/project/tag counts.
+        let del_anc = deleted_ancestor_ids(&self.state);
+        let inbox_id = bound(&self.state, "inbox");
+        let visible_done_projs: HashSet<&str> = rows(&self.state, "projects")
+            .iter()
+            .filter(|p| p["shared"] == true || p["showCompleted"] == true)
+            .map(|p| txt(p, "id"))
+            .collect();
+        let mut inbox_cnt = 0usize;
+        let mut today_cnt = 0usize;
+        let mut tomorrow_cnt = 0usize;
+        let mut next_cnt = 0usize;
+        let mut recurring_cnt = 0usize;
+        let mut trash_cnt = 0usize;
+        let mut proj_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for t in rows(&self.state, "tasks") {
+            let tid = txt(t, "id");
+            if t["deleted"] == true || del_anc.contains(tid) {
+                trash_cnt += 1;
+                continue;
+            }
+            let pid = txt(t, "project");
+            if t["done"] == true {
+                if t["daily"] != true && visible_done_projs.contains(pid) {
+                    *proj_counts.entry(pid).or_default() += 1;
+                }
+                continue;
+            }
+            if pid == inbox_id {
+                inbox_cnt += 1;
+            }
+            let due = txt(t, "day");
+            if !due.is_empty() && due <= now {
+                today_cnt += 1;
+            }
+            if due == next {
+                tomorrow_cnt += 1;
+            }
+            if !due.is_empty() && due >= next {
+                next_cnt += 1;
+            }
+            if t["daily"] == true {
+                recurring_cnt += 1;
+            }
+            *proj_counts.entry(pid).or_default() += 1;
+        }
+        let nav_cnt_for = |k: &str| -> usize {
+            match k {
+                "inbox" => inbox_cnt,
+                "today" => today_cnt,
+                "tomorrow" => tomorrow_cnt,
+                "next" => next_cnt,
+                "recurring" => recurring_cnt,
+                "trash" => trash_cnt,
+                "completed" => 0,
+                _ => proj_counts.get(k).copied().unwrap_or(0),
+            }
+        };
 
         let app_icon_path = if self.local_cfg.icon_style == "round" {
             "icons/hina-round.png"
@@ -3082,7 +3277,7 @@ impl Hina {
             .gap(px(2.));
 
         for (k, icon, label_id) in NAV {
-            let cnt = self.nav_count(k, now, next);
+            let cnt = nav_cnt_for(k);
             let is_sel = self.screen == "list" && self.view == *k;
             let badge = if *k == "completed" { None } else { Some(cnt) };
             menu = menu.child(
@@ -3150,7 +3345,7 @@ impl Hina {
                     .then_with(|| txt(a, "name").cmp(txt(b, "name")))
             });
             let collapsed = self.collapsed_projects.contains(pid);
-            let cnt = self.nav_count(pid, now, next);
+            let cnt = nav_cnt_for(pid);
             let is_sel = self.screen == "list" && self.view == pid;
 
             let mut label_row = row().gap(px(6.));
@@ -3209,7 +3404,7 @@ impl Hina {
             if !collapsed {
                 for ch in children {
                     let cid = txt(ch, "id");
-                    let ccnt = self.nav_count(cid, now, next);
+                    let ccnt = nav_cnt_for(cid);
                     let ch_sel = self.screen == "list" && self.view == cid;
                     let mut ch_row = row().gap(px(6.));
                     if let Some(c) = theme::parse_hex_color(txt(ch, "color")) {
@@ -3289,7 +3484,7 @@ impl Hina {
             if self.archived_open {
                 for ap in archived_projects {
                     let aid = txt(ap, "id");
-                    let acnt = self.nav_count(aid, now, next);
+                    let acnt = nav_cnt_for(aid);
                     let a_sel = self.screen == "list" && self.view == aid;
                     let mut a_row = row().gap(px(6.));
                     let aicon = txt(ap, "icon");
@@ -4736,14 +4931,49 @@ impl Render for Hina {
         if self.screen == "settings" {
             center = center.child(self.render_settings(pal, cx));
         } else if self.screen == "list" {
-            let mut tasks: Vec<&V> = rows(&self.state, "tasks")
+            let all_task_rows = rows(&self.state, "tasks");
+            let del_anc = deleted_ancestor_ids(&self.state);
+            let inbox_id = bound(&self.state, "inbox");
+            let date_id = bound(&self.state, "date");
+            let visible_done_projs: HashSet<&str> = rows(&self.state, "projects")
+                .iter()
+                .filter(|p| p["shared"] == true || p["showCompleted"] == true)
+                .map(|p| txt(p, "id"))
+                .collect();
+            let mut title_by_id: std::collections::HashMap<&str, &str> =
+                std::collections::HashMap::with_capacity(all_task_rows.len());
+            let mut child_counts: std::collections::HashMap<&str, (usize, usize)> =
+                std::collections::HashMap::new();
+            for row in all_task_rows {
+                title_by_id.insert(txt(row, "id"), txt(row, "title"));
+                if row["deleted"] != true {
+                    let par = txt(row, "parent");
+                    if !par.is_empty() {
+                        let entry = child_counts.entry(par).or_default();
+                        entry.1 += 1;
+                        if row["done"] == true {
+                            entry.0 += 1;
+                        }
+                    }
+                }
+            }
+            let mut tasks: Vec<&V> = all_task_rows
                 .iter()
                 .filter(|t| {
                     if self.search.is_empty() {
-                        matches_view(&self.state, t, &self.view, &now, &next)
+                        matches_view_indexed(
+                            t,
+                            &self.view,
+                            &now,
+                            &next,
+                            &del_anc,
+                            &inbox_id,
+                            &date_id,
+                            &visible_done_projs,
+                        )
                     } else {
                         t["deleted"] != true
-                            && !has_deleted_ancestor(&self.state, t)
+                            && !del_anc.contains(txt(t, "id"))
                             && (["title", "description"]
                                 .iter()
                                 .any(|k| txt(t, k).to_lowercase().contains(&self.search))
@@ -4879,8 +5109,10 @@ impl Render for Hina {
             };
 
             let is_manual = sort_mode == "manual";
+            let total_ordered = ordered_tasks.len();
+            let render_limit = self.task_render_limit.max(200);
             let mut group = None;
-            for (t, depth) in ordered_tasks {
+            for (t, depth) in ordered_tasks.into_iter().take(render_limit) {
                 let id = txt(t, "id").to_owned();
                 let title_str = txt(t, "title").to_owned();
                 let late =
@@ -4967,19 +5199,16 @@ impl Render for Hina {
                             .child(rows(t, "images").len().to_string()),
                     );
                 }
-                let direct_children = child_tasks(&self.state, &id);
-                if !direct_children.is_empty() {
-                    let done_subs = direct_children.iter().filter(|s| s["done"] == true).count();
-                    meta_items.push(div().child(format!("{done_subs}/{}", direct_children.len())));
+                if let Some(&(done_subs, total_subs)) = child_counts.get(id.as_str()) {
+                    if total_subs > 0 {
+                        meta_items.push(div().child(format!("{done_subs}/{total_subs}")));
+                    }
                 }
                 if is_flat_view {
                     let par_id = txt(t, "parent");
                     if !par_id.is_empty() {
-                        if let Some(par) = rows(&self.state, "tasks")
-                            .iter()
-                            .find(|x| txt(x, "id") == par_id)
-                        {
-                            meta_items.push(div().child(format!("↳ {}", txt(par, "title"))));
+                        if let Some(&par_title) = title_by_id.get(par_id) {
+                            meta_items.push(div().child(format!("↳ {par_title}")));
                         }
                     }
                 }
@@ -5165,6 +5394,16 @@ impl Render for Hina {
 
                 list = list.child(card);
             }
+            if total_ordered > render_limit {
+                let remaining = total_ordered - render_limit;
+                list = list.child(row().justify_center().py_2().child(self.btn(
+                    "show_more_tasks",
+                    format!("{} (+{remaining})", self.t(201)),
+                    false,
+                    pal,
+                    cx,
+                )));
+            }
             center = center.child(list);
 
             // Floating circular '+' FAB at bottom-right (1-to-1 with Android 56dp FAB)
@@ -5341,6 +5580,91 @@ impl Render for Hina {
                             .text_color(rgb(pal.muted))
                             .child(self.t(125).to_owned()),
                     );
+                    if self.caldav_busy {
+                        let elapsed = self
+                            .caldav_started
+                            .map(|t| t.elapsed().as_secs())
+                            .unwrap_or(0);
+                        let active_dot = self.caldav_tick % 3;
+                        let mut dots = row().gap_1().flex_shrink_0();
+                        for i in 0..3 {
+                            dots = dots.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(
+                                if i == active_dot {
+                                    pal.accent
+                                } else {
+                                    pal.border
+                                },
+                            )));
+                        }
+                        let bar = if let Some((done, total)) = self.caldav_progress {
+                            let frac = ((done as f32) / (total.max(1) as f32)).clamp(0.08, 1.0);
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(rgb(pal.border))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac))
+                                        .rounded_full()
+                                        .bg(rgb(pal.accent)),
+                                )
+                        } else {
+                            let phase = (self.caldav_tick % 24) as f32 / 12.0;
+                            let pos = if phase <= 1.0 { phase } else { 2.0 - phase };
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(rgb(pal.border))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(pos * 0.68))
+                                        .w(relative(0.32))
+                                        .rounded_full()
+                                        .bg(rgb(pal.accent)),
+                                )
+                        };
+                        form = form.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_3()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(pal.border))
+                                .bg(rgb(pal.sidebar_bg))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(dots)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(self.caldav_stage.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(format!("{elapsed} {}", self.t(200))),
+                                        ),
+                                )
+                                .child(bar),
+                        );
+                    }
                     "caldav_fetch"
                 }
                 "preview" => {
@@ -5640,12 +5964,33 @@ impl Render for Hina {
                     "create_project"
                 }
             };
-            let submit_label = if submit == "caldav_fetch" {
-                self.t(126).to_owned()
+            if submit == "caldav_fetch" && self.caldav_busy {
+                form = form.child(
+                    row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(pal.border))
+                                .bg(rgb(pal.sidebar_bg))
+                                .text_sm()
+                                .text_color(rgb(pal.muted))
+                                .child(self.t(197).to_owned()),
+                        )
+                        .child(self.btn("caldav_cancel", self.t(198).to_owned(), false, pal, cx)),
+                );
+                center = center.child(form);
             } else {
-                self.t(112).to_owned()
-            };
-            center = center.child(form.child(self.btn(submit, submit_label, true, pal, cx)));
+                let submit_label = if submit == "caldav_fetch" {
+                    self.t(126).to_owned()
+                } else {
+                    self.t(112).to_owned()
+                };
+                center = center.child(form.child(self.btn(submit, submit_label, true, pal, cx)));
+            }
         }
 
         let resizing = self.resizing_sidebar;

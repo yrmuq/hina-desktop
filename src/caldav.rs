@@ -3,9 +3,32 @@ use crate::store::{bound, rows, txt, uid};
 use serde_json::{Value as V, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ureq::http;
 use url::Url;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DavProgress {
+    Connecting {
+        endpoint: String,
+    },
+    FindingHome,
+    ListingCollections,
+    FetchingList {
+        index: usize,
+        total: usize,
+        name: String,
+    },
+    ParsingList {
+        index: usize,
+        total: usize,
+        name: String,
+    },
+    LinkingSubtasks {
+        total_lists: usize,
+    },
+}
 
 const MAX_XML_BYTES: u64 = 32_000_000;
 const MAX_REDIRECTS: usize = 3;
@@ -519,7 +542,17 @@ fn fallback_name_from_href(href: &str) -> String {
         .to_owned()
 }
 
-pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V, String> {
+pub fn fetch_preview_with_progress<F>(
+    raw_url: &str,
+    username: &str,
+    password: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<V, String>
+where
+    F: FnMut(DavProgress),
+{
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let base = validate_server_url(raw_url)?;
     if username.trim().is_empty() || password.is_empty() {
         return Err("HINA-DESK09 Username and password are required".into());
@@ -563,6 +596,12 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
     let mut saw_auth_err = false;
 
     for cand in entry_candidates(&base) {
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
+        on_progress(DavProgress::Connecting {
+            endpoint: cand.path().to_owned(),
+        });
         let Ok((status, xml, final_url)) = dav_request(
             &agent,
             "PROPFIND",
@@ -594,6 +633,10 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
         if let Some(p) = parse_first_href(&xml, "current-user-principal") {
             if let Ok(principal_url) = final_url.join(&p) {
                 if same_origin(&base, &principal_url) {
+                    if is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    on_progress(DavProgress::FindingHome);
                     if let Ok((st2, xml2, purl2)) = dav_request(
                         &agent,
                         "PROPFIND",
@@ -621,6 +664,10 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
             }
         }
         // Fallback: user may have pasted a calendar home or single task list URL directly.
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
+        on_progress(DavProgress::ListingCollections);
         if let Ok((st3, xml3, lurl)) = dav_request(
             &agent,
             "PROPFIND",
@@ -646,6 +693,10 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
     }
 
     if let Some(home) = home_url {
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
+        on_progress(DavProgress::ListingCollections);
         let (st, xml, hurl) =
             dav_request(&agent, "PROPFIND", &home, &auth, Some("1"), Some(LIST_XML))?;
         if st == 401 || st == 403 {
@@ -681,7 +732,24 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
     let mut total_skipped = 0usize;
     let mut warnings: Vec<String> = Vec::new();
 
-    for (col_url, col) in direct_collections {
+    let total_lists = direct_collections.len();
+    for (idx, (col_url, col)) in direct_collections.into_iter().enumerate() {
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let list_name = {
+            let n = if col.name.is_empty() {
+                fallback_name_from_href(&col.href)
+            } else {
+                col.name.clone()
+            };
+            n.chars().take(200).collect::<String>()
+        };
+        on_progress(DavProgress::FetchingList {
+            index: idx + 1,
+            total: total_lists,
+            name: list_name.clone(),
+        });
         let mut combined_ical = String::new();
         let mut fetched = false;
 
@@ -711,6 +779,9 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
 
         // Fallback for Baikal / SabreDAV ICSExportPlugin if REPORT is unsupported.
         if !fetched {
+            if is_cancelled() {
+                return Err("cancelled".into());
+            }
             let mut export_url = col_url.clone();
             export_url.set_query(Some("export"));
             match dav_request(&agent, "GET", &export_url, &auth, None, None) {
@@ -720,25 +791,11 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
                     combined_ical = ical;
                 }
                 Ok((st, _, _)) => {
-                    warnings.push(format!(
-                        "Could not fetch list '{}' (HTTP {st})",
-                        if col.name.is_empty() {
-                            fallback_name_from_href(&col.href)
-                        } else {
-                            col.name.clone()
-                        }
-                    ));
+                    warnings.push(format!("Could not fetch list '{list_name}' (HTTP {st})"));
                     continue;
                 }
                 Err(e) => {
-                    warnings.push(format!(
-                        "Could not fetch list '{}': {e}",
-                        if col.name.is_empty() {
-                            fallback_name_from_href(&col.href)
-                        } else {
-                            col.name.clone()
-                        }
-                    ));
+                    warnings.push(format!("Could not fetch list '{list_name}': {e}"));
                     continue;
                 }
             }
@@ -747,15 +804,12 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
         if !combined_ical.contains("BEGIN:VTODO") {
             continue;
         }
+        on_progress(DavProgress::ParsingList {
+            index: idx + 1,
+            total: total_lists,
+            name: list_name.clone(),
+        });
         let (items, skipped, list_warnings) = ics::parse_raw(&combined_ical)?;
-        let list_name = {
-            let n = if col.name.is_empty() {
-                fallback_name_from_href(&col.href)
-            } else {
-                col.name.clone()
-            };
-            n.chars().take(200).collect::<String>()
-        };
         total_skipped += skipped;
         for w in list_warnings {
             warnings.push(format!("{list_name}: {w}"));
@@ -763,6 +817,9 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
         raw_groups.push((list_name, col.color, items, skipped));
     }
 
+    on_progress(DavProgress::LinkingSubtasks {
+        total_lists: raw_groups.len(),
+    });
     // Link RELATED-TO subtasks globally across all fetched CalDAV lists.
     let (lists, all_tasks, total_subtasks, total_done, link_warnings) =
         ics::resolve_subtasks_grouped(raw_groups);
@@ -917,17 +974,31 @@ pub fn include_grouped(state: &mut V, preview: &V) -> (usize, usize) {
         }
     }
 
-    state["projects"]
-        .as_array_mut()
-        .unwrap()
-        .extend(new_projects);
-    state["tasks"].as_array_mut().unwrap().extend(new_tasks);
+    if !state["projects"].is_array() {
+        state["projects"] = json!([]);
+    }
+    if !state["tasks"].is_array() {
+        state["tasks"] = json!([]);
+    }
+    if let Some(arr) = state["projects"].as_array_mut() {
+        arr.extend(new_projects);
+    }
+    if let Some(arr) = state["tasks"].as_array_mut() {
+        arr.extend(new_tasks);
+    }
     if online {
-        state["create"].as_array_mut().unwrap().extend(create_queue);
-        state["pending"]
-            .as_array_mut()
-            .unwrap()
-            .extend(pending_queue);
+        if !state["create"].is_array() {
+            state["create"] = json!([]);
+        }
+        if !state["pending"].is_array() {
+            state["pending"] = json!([]);
+        }
+        if let Some(arr) = state["create"].as_array_mut() {
+            arr.extend(create_queue);
+        }
+        if let Some(arr) = state["pending"].as_array_mut() {
+            arr.extend(pending_queue);
+        }
     }
     (added_projects, added_tasks)
 }
