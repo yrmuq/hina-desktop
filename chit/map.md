@@ -8,8 +8,8 @@
 - `src/markdown.rs` renders Markdown task descriptions (headings, lists, checklists, quotes, inline bold/code).
 - `src/links.rs` resolves SMB/NFS/local path prefix mappings and opens URLs/resources safely via `xdg-open`.
 - `src/desktop_env.rs` manages XDG login autostart entries and Wayland/X11 clipboard image reading.
-- `src/repeats.rs` implements scheduled and after-completion recurrence matching `docs/examples.json`.
-- `src/ics.rs` parses VTODO items including UTC/TZID conversion, due time, priority, tags, monthly/ordinal RRULE, all VALARM triggers, and `RELATED-TO` subtasks with preview warnings.
-- `src/caldav.rs` performs one-time read-only CalDAV discovery and bulk VTODO import (no sync or stored credentials) with safe XML parsing and project-name reuse.
+- `src/repeats.rs` implements scheduled and after-completion recurrence (including multi-day/multi-ordinal monthly and yearly rules) matching `docs/examples.json`.
+- `src/ics.rs` parses VTODO items including UTC/TZID conversion, due time, priority, tags, multi-monthly/yearly RRULE, all VALARM triggers, and full-fledged `RELATED-TO` child tasks with preview warnings.
+- `src/caldav.rs` performs one-time read-only CalDAV discovery and bulk VTODO import (no sync or stored credentials) with safe XML parsing, cross-list `RELATED-TO` subtask linking, and project-name reuse.
 - `src/photos.rs` validates, encrypts, stages (file & clipboard), uploads, and previews image attachments.
 - `src/vault.rs` encrypts and migrates local SQLite profile payloads; `src/notifications.rs` dispatches desktop reminders and shared project activity notifications.

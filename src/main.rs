@@ -795,14 +795,9 @@ impl Hina {
             b["images"] = json!(images);
         }
 
-        let sub = self.field(10, cx).trim().to_owned();
-        if !sub.is_empty() {
-            let mut subs = rows(&b, "subtasks").to_vec();
-            if subs.len() < 100 && sub.len() <= 1024 {
-                subs.push(json!({"id": uid(), "title": sub, "done": false}));
-                b["subtasks"] = json!(subs);
-            }
-        }
+        let sub_title = self.field(10, cx).trim().to_owned();
+        let parent_for_new_sub = txt(&b, "id").to_owned();
+        let proj_for_new_sub = b["project"].clone();
 
         let cmt = self.field(12, cx).trim().to_owned();
         if !cmt.is_empty() {
@@ -886,7 +881,29 @@ impl Hina {
             cx.notify();
             return;
         }
-        self.apply_and_sync(b, false, true, cx);
+        if !sub_title.is_empty() && sub_title.len() <= 2000 {
+            let mut s = self.state.clone();
+            apply(&mut s, b, false);
+            apply(
+                &mut s,
+                json!({
+                    "id": uid(),
+                    "project": proj_for_new_sub,
+                    "parent": parent_for_new_sub,
+                    "title": sub_title,
+                    "done": false,
+                    "priority": 4,
+                    "sortOrder": "n"
+                }),
+                false,
+            );
+            if self.save(s) {
+                self.back();
+                self.sync(cx);
+            }
+        } else {
+            self.apply_and_sync(b, false, true, cx);
+        }
         if self.quick_add_mode {
             cx.quit();
         }
@@ -1698,12 +1715,27 @@ impl Hina {
                 self.draft["recurrence"] = V::Object(rec);
             }
             "child" | "dropchild" => {
-                if let Some(items) = self.draft["subtasks"].as_array_mut() {
+                if let Some(child_orig) = rows(&self.state, "tasks")
+                    .iter()
+                    .find(|t| txt(t, "id") == id)
+                    .cloned()
+                {
+                    let mut updated = child_orig;
                     if op == "dropchild" {
-                        items.retain(|i| i["id"] != id);
-                    } else if let Some(item) = items.iter_mut().find(|i| i["id"] == id) {
-                        item["done"] = json!(item["done"] != true);
+                        updated["deleted"] = json!(true);
+                    } else {
+                        updated["done"] = json!(updated["done"] != true);
                     }
+                    self.apply_and_sync(updated, false, false, cx);
+                }
+            }
+            "openchild" => {
+                if let Some(child_orig) = rows(&self.state, "tasks")
+                    .iter()
+                    .find(|t| txt(t, "id") == id)
+                    .cloned()
+                {
+                    self.open_task_detail(child_orig, win, cx);
                 }
             }
             "save" => self.save_detail(cx),
@@ -2372,24 +2404,52 @@ impl Hina {
         }
 
         // Subtasks
+        let parent_id_str = txt(&self.draft, "parent").to_owned();
+        if !parent_id_str.is_empty() {
+            if let Some(par) = rows(&self.state, "tasks")
+                .iter()
+                .find(|t| txt(t, "id") == parent_id_str)
+            {
+                let par_id = txt(par, "id");
+                pane = pane.child(self.btn(
+                    &format!("openchild:{par_id}"),
+                    format!("← {}", txt(par, "title")),
+                    false,
+                    pal,
+                    cx,
+                ));
+            }
+        }
         pane = pane.child(
             div()
                 .text_xs()
                 .text_color(rgb(pal.muted))
                 .child(self.t(55).to_owned()),
         );
-        for item in rows(&self.draft, "subtasks") {
+        for item in child_tasks(&self.state, txt(&self.draft, "id")) {
             let sid = txt(item, "id");
             let done = item["done"] == true;
+            let day_badge = if txt(item, "day").is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", txt(item, "day"))
+            };
             pane = pane.child(
                 row()
                     .child(self.btn(
                         &format!("child:{sid}"),
-                        format!("{} {}", if done { "☑" } else { "☐" }, txt(item, "title")),
+                        if done { "☑" } else { "☐" },
                         done,
                         pal,
                         cx,
                     ))
+                    .child(div().flex_1().child(self.btn(
+                        &format!("openchild:{sid}"),
+                        format!("{}{day_badge}", txt(item, "title")),
+                        false,
+                        pal,
+                        cx,
+                    )))
                     .child(self.btn(&format!("dropchild:{sid}"), "×", false, pal, cx)),
             );
         }
@@ -2984,9 +3044,47 @@ impl Render for Hina {
                 );
             }
 
+            let is_flat_view = !self.search.is_empty()
+                || matches!(
+                    self.view.as_str(),
+                    "today" | "tomorrow" | "next" | "recurring" | "completed" | "trash"
+                )
+                || self.view.starts_with("tag:");
+            let ordered_tasks: Vec<(&V, usize)> = if is_flat_view {
+                tasks.into_iter().map(|t| (t, 0)).collect()
+            } else {
+                let visible_ids: HashSet<&str> = tasks.iter().map(|t| txt(t, "id")).collect();
+                let mut children_map: BTreeMap<&str, Vec<&V>> = BTreeMap::new();
+                let mut roots: Vec<&V> = Vec::new();
+                for t in &tasks {
+                    let par = txt(t, "parent");
+                    if !par.is_empty() && visible_ids.contains(par) {
+                        children_map.entry(par).or_default().push(*t);
+                    } else {
+                        roots.push(*t);
+                    }
+                }
+                let mut flat_out: Vec<(&V, usize)> = Vec::new();
+                let mut stack: Vec<(&V, usize)> = roots.into_iter().rev().map(|t| (t, 0)).collect();
+                let mut visited: HashSet<&str> = HashSet::new();
+                while let Some((cur, depth)) = stack.pop() {
+                    let cid = txt(cur, "id");
+                    if !visited.insert(cid) {
+                        continue;
+                    }
+                    flat_out.push((cur, depth.min(6)));
+                    if let Some(ch) = children_map.get(cid) {
+                        for c in ch.iter().rev() {
+                            stack.push((*c, depth + 1));
+                        }
+                    }
+                }
+                flat_out
+            };
+
             let is_manual = sort_mode == "manual";
             let mut group = None;
-            for t in tasks {
+            for (t, depth) in ordered_tasks {
                 let id = txt(t, "id").to_owned();
                 let title_str = txt(t, "title").to_owned();
                 let late =
@@ -3060,13 +3158,21 @@ impl Render for Hina {
                             .child(rows(t, "images").len().to_string()),
                     );
                 }
-                if !rows(t, "subtasks").is_empty() {
-                    let done_subs = rows(t, "subtasks")
-                        .iter()
-                        .filter(|s| s["done"] == true)
-                        .count();
-                    meta_items
-                        .push(div().child(format!("{done_subs}/{}", rows(t, "subtasks").len())));
+                let direct_children = child_tasks(&self.state, &id);
+                if !direct_children.is_empty() {
+                    let done_subs = direct_children.iter().filter(|s| s["done"] == true).count();
+                    meta_items.push(div().child(format!("{done_subs}/{}", direct_children.len())));
+                }
+                if is_flat_view {
+                    let par_id = txt(t, "parent");
+                    if !par_id.is_empty() {
+                        if let Some(par) = rows(&self.state, "tasks")
+                            .iter()
+                            .find(|x| txt(x, "id") == par_id)
+                        {
+                            meta_items.push(div().child(format!("↳ {}", txt(par, "title"))));
+                        }
+                    }
                 }
                 if !rows(t, "comments").is_empty() {
                     meta_items.push(
@@ -3152,6 +3258,9 @@ impl Render for Hina {
                 let mut card = row()
                     .id(SharedString::from(card_id))
                     .w_full()
+                    .when(depth > 0, |d| {
+                        d.ml(px(depth as f32 * 22.)).w_auto().border_l_2()
+                    })
                     .px_3()
                     .py_2p5()
                     .gap_3()
@@ -3365,10 +3474,10 @@ impl Render for Hina {
                     let dups = caldav::count_duplicates(&self.state, &self.draft);
                     let total_tasks = rows(&self.draft, "tasks").len();
                     let new_tasks = total_tasks.saturating_sub(dups);
-                    let total_subs: usize = rows(&self.draft, "tasks")
+                    let total_subs = rows(&self.draft, "tasks")
                         .iter()
-                        .map(|t| t["subtasks"].as_array().map_or(0, Vec::len))
-                        .sum();
+                        .filter(|t| !txt(t, "parent").is_empty())
+                        .count();
                     let skipped = self.draft["skipped"].as_u64().unwrap_or(0);
                     form = form.child(div().font_weight(FontWeight::BOLD).child(format!(
                         "{} · {}: {new_tasks} · {}: {total_subs} · {}: {dups} · {}: {skipped}",

@@ -658,11 +658,8 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
     direct_collections
         .retain(|(u, _)| seen_urls.insert(u.as_str().trim_end_matches('/').to_owned()));
 
-    let mut lists = Vec::new();
-    let mut all_tasks = Vec::new();
+    let mut raw_groups: Vec<(String, String, Vec<(V, Option<String>)>, usize)> = Vec::new();
     let mut total_skipped = 0usize;
-    let mut total_subtasks = 0usize;
-    let mut total_done = 0usize;
     let mut warnings: Vec<String> = Vec::new();
 
     for (col_url, col) in direct_collections {
@@ -716,7 +713,7 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
         if !combined_ical.contains("BEGIN:VTODO") {
             continue;
         }
-        let parsed = ics::parse(&combined_ical)?;
+        let (items, skipped, list_warnings) = ics::parse_raw(&combined_ical)?;
         let list_name = {
             let n = if col.name.is_empty() {
                 fallback_name_from_href(&col.href)
@@ -725,31 +722,17 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
             };
             n.chars().take(200).collect::<String>()
         };
-        let list_tasks = rows(&parsed, "tasks").to_vec();
-        let skipped = parsed["skipped"].as_u64().unwrap_or(0) as usize;
-        let sub_count: usize = list_tasks
-            .iter()
-            .map(|t| t["subtasks"].as_array().map_or(0, Vec::len))
-            .sum();
-        let done_count = list_tasks.iter().filter(|t| t["done"] == true).count();
         total_skipped += skipped;
-        total_subtasks += sub_count;
-        total_done += done_count;
-        for w in rows(&parsed, "warnings") {
-            if let Some(s) = w.as_str() {
-                warnings.push(format!("{list_name}: {s}"));
-            }
+        for w in list_warnings {
+            warnings.push(format!("{list_name}: {w}"));
         }
-        all_tasks.extend(list_tasks.iter().cloned());
-        lists.push(json!({
-            "name": list_name,
-            "color": col.color,
-            "tasks": list_tasks,
-            "skipped": skipped,
-            "subtasks": sub_count,
-            "done": done_count,
-        }));
+        raw_groups.push((list_name, col.color, items, skipped));
     }
+
+    // Link RELATED-TO subtasks globally across all fetched CalDAV lists.
+    let (lists, all_tasks, total_subtasks, total_done, link_warnings) =
+        ics::resolve_subtasks_grouped(raw_groups);
+    warnings.extend(link_warnings);
 
     Ok(json!({
         "source": "caldav",

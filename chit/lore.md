@@ -4,6 +4,7 @@
 - Key online profiles by `serverId|accountId` and verify cryptographic server identity (`POST /api/v1/identity/verify`) before sending tokens to a new server domain.
 - Never pass user file, SMB, or NFS paths through a shell when launching `xdg-open` or reading clipboard images.
 - Keep CalDAV import strictly one-time and read-only; never persist CalDAV server URLs, usernames, or passwords.
+- Model subtasks as full-fledged tasks linked via `parent` in the same project; dating a subtask never splits it out of its parent's project, and moves/trash/restore cascade to descendants.
 
 ## Compatibility Workarounds
 

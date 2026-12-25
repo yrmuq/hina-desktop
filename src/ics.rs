@@ -8,7 +8,6 @@ use std::path::Path;
 const MAX_FILE_BYTES: u64 = 32_000_000;
 const MAX_TASKS_PER_COLLECTION: usize = 50_000;
 const MAX_REMINDERS: usize = 20;
-const MAX_SUBTASKS: usize = 100;
 
 pub fn read(path: &Path) -> Result<V, String> {
     let file = std::fs::File::open(path).map_err(|_| "HINA-DESK06 ICS open failed")?;
@@ -458,35 +457,91 @@ where
             }
             rule["byWeekday"] = json!(wds);
         }
-    } else if freq == "monthly" {
+    } else if freq == "monthly" || freq == "yearly" {
+        if freq == "yearly" {
+            if let Some(bm) = parts.get("BYMONTH") {
+                let mut months = Vec::new();
+                for tok in bm.split(',') {
+                    let m: u8 = tok.trim().parse().ok()?;
+                    if !(1..=12).contains(&m) {
+                        return None;
+                    }
+                    if !months.contains(&m) {
+                        months.push(m);
+                    }
+                }
+                if !months.is_empty() {
+                    months.sort_unstable();
+                    rule["byMonth"] = json!(months);
+                }
+            }
+        }
         if let Some(bmd) = parts.get("BYMONTHDAY") {
-            let vals: Vec<&str> = bmd.split(',').map(str::trim).collect();
-            if vals.len() != 1 {
+            let mut days = Vec::new();
+            for tok in bmd.split(',') {
+                let d: i8 = tok.trim().parse().ok()?;
+                if d != -1 && !(1..=31).contains(&d) {
+                    return None;
+                }
+                if !days.contains(&d) {
+                    days.push(d);
+                }
+            }
+            if days.is_empty() {
                 return None;
             }
-            let d: i32 = vals[0].parse().ok()?;
-            if d == -1 {
-                rule["monthlyMode"] = json!("last_day");
-            } else if (1..=31).contains(&d) {
-                rule["monthlyMode"] = json!("day_of_month");
-                anchor_override = Some(d as u32);
+            if freq == "monthly" && days.len() == 1 && !parts.contains_key("BYDAY") {
+                if days[0] == -1 {
+                    rule["monthlyMode"] = json!("last_day");
+                } else {
+                    rule["monthlyMode"] = json!("day_of_month");
+                    anchor_override = Some(days[0] as u32);
+                }
             } else {
-                return None;
+                rule["monthlyDays"] = json!(days);
             }
-        } else if let Some(byday) = parts.get("BYDAY") {
-            let vals: Vec<&str> = byday.split(',').map(str::trim).collect();
-            if vals.len() != 1 {
-                return None;
-            }
-            let (ord, wd) = parse_ordinal_weekday(vals[0])?;
-            let setpos = parts
+        }
+        if let Some(byday) = parts.get("BYDAY") {
+            let setpos_list: Vec<i8> = parts
                 .get("BYSETPOS")
-                .and_then(|s| s.parse::<i8>().ok())
-                .filter(|&n| n != 0 && (-5..=5).contains(&n));
-            let nth = ord.or(setpos)?;
-            rule["monthlyMode"] = json!("nth_weekday");
-            rule["nth"] = json!(nth);
-            rule["weekday"] = json!(wd);
+                .map(|raw| {
+                    raw.split(',')
+                        .filter_map(|s| s.trim().parse::<i8>().ok())
+                        .filter(|&n| n != 0 && (-5..=5).contains(&n))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut wds: Vec<(i8, &'static str)> = Vec::new();
+            for tok in byday.split(',') {
+                let (ord, wd) = parse_ordinal_weekday(tok)?;
+                if let Some(n) = ord {
+                    if !wds.contains(&(n, wd)) {
+                        wds.push((n, wd));
+                    }
+                } else if !setpos_list.is_empty() {
+                    for &sp in &setpos_list {
+                        if !wds.contains(&(sp, wd)) {
+                            wds.push((sp, wd));
+                        }
+                    }
+                } else {
+                    return None;
+                }
+            }
+            if wds.is_empty() {
+                return None;
+            }
+            if freq == "monthly" && wds.len() == 1 && !parts.contains_key("BYMONTHDAY") {
+                rule["monthlyMode"] = json!("nth_weekday");
+                rule["nth"] = json!(wds[0].0);
+                rule["weekday"] = json!(wds[0].1);
+            } else {
+                rule["monthlyWeekdays"] = json!(
+                    wds.into_iter()
+                        .map(|(n, wd)| json!({"nth": n, "weekday": wd}))
+                        .collect::<Vec<_>>()
+                );
+            }
         }
     }
 
@@ -568,16 +623,15 @@ fn unfold_ical(s: &str) -> String {
         .replace("\n\t", "")
 }
 
-/// Resolve parent-child `RELATED-TO` links into Hina `subtasks` arrays with cycle protection.
-fn resolve_subtasks(mut items: Vec<(V, Option<String>)>, stats: &mut ImportStats) -> Vec<V> {
+/// Resolve parent-child `RELATED-TO` links into full-fledged child tasks with `parent` UUIDs.
+/// Every child keeps all fields (description, due date/time, reminders, recurrence, tags, etc.).
+fn resolve_subtasks(mut items: Vec<(V, Option<String>)>) -> Vec<V> {
+    let n = items.len();
     let uid_to_idx: HashMap<String, usize> = items
         .iter()
         .enumerate()
         .map(|(i, (t, _))| (txt(t, "icsUid").to_owned(), i))
         .collect();
-
-    // Determine effective root ancestor for each item; cycle members stay top-level.
-    let n = items.len();
     let mut parent_idx: Vec<Option<usize>> = vec![None; n];
     for (i, (_, p_uid)) in items.iter().enumerate() {
         if let Some(pu) = p_uid.as_deref() {
@@ -588,7 +642,6 @@ fn resolve_subtasks(mut items: Vec<(V, Option<String>)>, stats: &mut ImportStats
             }
         }
     }
-    // Break any cycles.
     for i in 0..n {
         let mut cur = parent_idx[i];
         let mut steps = 0usize;
@@ -601,7 +654,76 @@ fn resolve_subtasks(mut items: Vec<(V, Option<String>)>, stats: &mut ImportStats
             steps += 1;
         }
     }
-    // Compute depth so we attach children to their root task and preserve nested `parent` IDs.
+    let mut depth = vec![0usize; n];
+    for i in 0..n {
+        let mut cur = i;
+        let mut d = 0usize;
+        while let Some(p) = parent_idx[cur] {
+            cur = p;
+            d += 1;
+        }
+        depth[i] = d;
+    }
+    let parent_ids: Vec<Option<String>> = parent_idx
+        .iter()
+        .map(|p| p.map(|pi| txt(&items[pi].0, "id").to_owned()))
+        .collect();
+    for (i, pid) in parent_ids.into_iter().enumerate() {
+        if let Some(p) = pid {
+            items[i].0["parent"] = json!(p);
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (depth[i], i));
+    order.into_iter().map(|i| items[i].0.clone()).collect()
+}
+
+/// Resolve parent-child `RELATED-TO` links across all CalDAV lists without flattening subtasks.
+/// Child tasks move into their root ancestor's list and keep every imported field intact.
+pub fn resolve_subtasks_grouped(
+    groups: Vec<(String, String, Vec<(V, Option<String>)>, usize)>,
+) -> (Vec<V>, Vec<V>, usize, usize, Vec<String>) {
+    let mut flat: Vec<(usize, V, Option<String>)> = Vec::new();
+    let mut seen_uids: HashSet<String> = HashSet::new();
+    let mut meta: Vec<(String, String, usize)> = Vec::new();
+    for (list_idx, (name, color, items, skipped)) in groups.into_iter().enumerate() {
+        meta.push((name, color, skipped));
+        for (task, p_uid) in items {
+            let u = txt(&task, "icsUid").to_owned();
+            if !u.is_empty() && !seen_uids.insert(u) {
+                continue;
+            }
+            flat.push((list_idx, task, p_uid));
+        }
+    }
+    let n = flat.len();
+    let uid_to_idx: HashMap<String, usize> = flat
+        .iter()
+        .enumerate()
+        .map(|(i, (_, t, _))| (txt(t, "icsUid").to_owned(), i))
+        .collect();
+    let mut parent_idx: Vec<Option<usize>> = vec![None; n];
+    for (i, (_, _, p_uid)) in flat.iter().enumerate() {
+        if let Some(pu) = p_uid.as_deref() {
+            if let Some(&pi) = uid_to_idx.get(pu) {
+                if pi != i {
+                    parent_idx[i] = Some(pi);
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        let mut cur = parent_idx[i];
+        let mut steps = 0usize;
+        while let Some(p) = cur {
+            if p == i || steps > n {
+                parent_idx[i] = None;
+                break;
+            }
+            cur = parent_idx[p];
+            steps += 1;
+        }
+    }
     let mut depth = vec![0usize; n];
     let mut root_of = vec![0usize; n];
     for i in 0..n {
@@ -614,51 +736,78 @@ fn resolve_subtasks(mut items: Vec<(V, Option<String>)>, stats: &mut ImportStats
         root_of[i] = cur;
         depth[i] = d;
     }
+    let parent_ids: Vec<Option<String>> = parent_idx
+        .iter()
+        .map(|p| p.map(|pi| txt(&flat[pi].1, "id").to_owned()))
+        .collect();
+    for (i, pid) in parent_ids.into_iter().enumerate() {
+        if let Some(p) = pid {
+            flat[i].1["parent"] = json!(p);
+        }
+        flat[i].0 = flat[root_of[i]].0;
+    }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| (depth[i], i));
 
-    let mut attached = vec![false; n];
+    let mut per_list_tasks: Vec<Vec<V>> = vec![Vec::new(); meta.len()];
+    let mut all_tasks = Vec::new();
+    let mut total_subs = 0usize;
+    let mut total_done = 0usize;
     for i in order {
-        let Some(pi) = parent_idx[i] else {
-            continue;
-        };
-        let root = root_of[i];
-        let child = &items[i].0;
-        let has_extra = !txt(child, "description").is_empty()
-            || !txt(child, "day").is_empty()
-            || !txt(child, "url").is_empty();
-        let existing_len = items[root].0["subtasks"].as_array().map_or(0, Vec::len);
-        if existing_len >= MAX_SUBTASKS {
-            continue;
+        let (list_idx, ref task, _) = flat[i];
+        if !txt(task, "parent").is_empty() {
+            total_subs += 1;
         }
-        if has_extra {
-            stats.flattened_subtask_notes += 1;
+        if task["done"] == true {
+            total_done += 1;
         }
-        let mut sub = json!({
-            "id": child["id"].clone(),
-            "title": child["title"].clone(),
-            "done": child["done"].clone(),
-        });
-        if pi != root {
-            sub["parent"] = items[pi].0["id"].clone();
-        }
-        if items[root].0.get("subtasks").is_none() {
-            items[root].0["subtasks"] = json!([]);
-        }
-        if let Some(arr) = items[root].0["subtasks"].as_array_mut() {
-            arr.push(sub);
-            attached[i] = true;
-        }
+        all_tasks.push(task.clone());
+        per_list_tasks[list_idx].push(task.clone());
     }
 
-    items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, (task, _))| (!attached[i]).then_some(task))
-        .collect()
+    let mut lists = Vec::new();
+    for ((name, color, skipped), tasks) in meta.into_iter().zip(per_list_tasks) {
+        if tasks.is_empty() {
+            continue;
+        }
+        let sub_count = tasks
+            .iter()
+            .filter(|t| !txt(t, "parent").is_empty())
+            .count();
+        let done_count = tasks.iter().filter(|t| t["done"] == true).count();
+        lists.push(json!({
+            "name": name,
+            "color": color,
+            "tasks": tasks,
+            "skipped": skipped,
+            "subtasks": sub_count,
+            "done": done_count,
+        }));
+    }
+    (lists, all_tasks, total_subs, total_done, Vec::new())
+}
+
+pub fn parse_raw(s: &str) -> Result<(Vec<(V, Option<String>)>, usize, Vec<String>), String> {
+    parse_raw_with_converter(s, |utc| utc.with_timezone(&Local).naive_local())
 }
 
 pub fn parse_with_converter<F>(s: &str, to_target_local: F) -> Result<V, String>
+where
+    F: Fn(DateTime<Utc>) -> NaiveDateTime,
+{
+    let (raw_items, skipped, warnings) = parse_raw_with_converter(s, to_target_local)?;
+    let tasks = resolve_subtasks(raw_items);
+    Ok(json!({
+        "tasks": tasks,
+        "skipped": skipped,
+        "warnings": warnings
+    }))
+}
+
+fn parse_raw_with_converter<F>(
+    s: &str,
+    to_target_local: F,
+) -> Result<(Vec<(V, Option<String>)>, usize, Vec<String>), String>
 where
     F: Fn(DateTime<Utc>) -> NaiveDateTime,
 {
@@ -868,14 +1017,7 @@ where
         }
     }
 
-    let tasks = resolve_subtasks(raw_items, &mut stats);
-    let skipped = stats.skipped;
-    let warnings = stats.warnings();
-    Ok(json!({
-        "tasks": tasks,
-        "skipped": skipped,
-        "warnings": warnings
-    }))
+    Ok((raw_items, stats.skipped, stats.warnings()))
 }
 
 pub fn parse(s: &str) -> Result<V, String> {
@@ -955,14 +1097,20 @@ mod tests {
 
     #[test]
     fn links_related_to_subtasks_and_monthly_last_day() {
-        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:child1\r\nSUMMARY:Sub A\r\nSTATUS:COMPLETED\r\nRELATED-TO:root1\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:root1\r\nSUMMARY:Parent\r\nDTSTART;VALUE=DATE:20261201\r\nDUE;VALUE=DATE:20261231\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=-1\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:cancel1\r\nSUMMARY:Drop me\r\nSTATUS:CANCELLED\r\nEND:VTODO\r\nEND:VCALENDAR";
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:child1\r\nSUMMARY:Sub A\r\nDESCRIPTION:Full note\r\nDUE;VALUE=DATE:20261220\r\nPRIORITY:1\r\nSTATUS:COMPLETED\r\nRELATED-TO:root1\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:root1\r\nSUMMARY:Parent\r\nDTSTART;VALUE=DATE:20261201\r\nDUE;VALUE=DATE:20261231\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=-1\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:cancel1\r\nSUMMARY:Drop me\r\nSTATUS:CANCELLED\r\nEND:VTODO\r\nEND:VCALENDAR";
         let p = parse_with_converter(ics, to_msk).unwrap();
-        assert_eq!(rows(&p, "tasks").len(), 1);
-        let root = &p["tasks"][0];
+        let tasks = rows(&p, "tasks");
+        assert_eq!(tasks.len(), 2);
+        let root = &tasks[0];
+        let child = &tasks[1];
         assert_eq!(root["title"], "Parent");
         assert_eq!(root["recurrence"]["monthlyMode"], "last_day");
-        assert_eq!(root["subtasks"][0]["title"], "Sub A");
-        assert_eq!(root["subtasks"][0]["done"], true);
+        assert_eq!(child["title"], "Sub A");
+        assert_eq!(child["parent"], root["id"]);
+        assert_eq!(child["description"], "Full note");
+        assert_eq!(child["day"], "2026-12-20");
+        assert_eq!(child["priority"], 1);
+        assert_eq!(child["done"], true);
         assert_eq!(p["skipped"], 1);
         let warns = p["warnings"].as_array().unwrap();
         assert!(
@@ -984,5 +1132,56 @@ mod tests {
         assert_eq!(rows(&p, "tasks").len(), 0);
         assert_eq!(p["skipped"], 2);
         assert!(p["warnings"].as_array().unwrap().len() >= 2);
+    }
+
+    #[test]
+    fn parses_multi_monthly_and_yearly_ordinal_rules() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:m1\r\nSUMMARY:Twice monthly\r\nDUE;VALUE=DATE:20261201\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=1,15\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:m2\r\nSUMMARY:Two Fridays\r\nDUE;VALUE=DATE:20261204\r\nRRULE:FREQ=MONTHLY;BYDAY=1FR,3FR\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:y1\r\nSUMMARY:Last Mon May\r\nDUE;VALUE=DATE:20260525\r\nRRULE:FREQ=YEARLY;BYMONTH=5;BYDAY=-1MO\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:y2\r\nSUMMARY:Jan and Jul 1\r\nDUE;VALUE=DATE:20260101\r\nRRULE:FREQ=YEARLY;BYMONTH=1,7;BYMONTHDAY=1\r\nEND:VTODO\r\nEND:VCALENDAR";
+        let p = parse_with_converter(ics, to_msk).unwrap();
+        let tasks = rows(&p, "tasks");
+        assert_eq!(tasks.len(), 4);
+        assert_eq!(tasks[0]["recurrence"]["monthlyDays"], json!([1, 15]));
+        assert_eq!(
+            tasks[1]["recurrence"]["monthlyWeekdays"],
+            json!([{"nth": 1, "weekday": "FR"}, {"nth": 3, "weekday": "FR"}])
+        );
+        assert_eq!(tasks[2]["recurrence"]["byMonth"], json!([5]));
+        assert_eq!(
+            tasks[2]["recurrence"]["monthlyWeekdays"],
+            json!([{"nth": -1, "weekday": "MO"}])
+        );
+        assert_eq!(tasks[3]["recurrence"]["byMonth"], json!([1, 7]));
+        assert_eq!(tasks[3]["recurrence"]["monthlyDays"], json!([1]));
+    }
+
+    #[test]
+    fn links_subtasks_across_different_caldav_lists() {
+        let g1 = (
+            "Work".into(),
+            "#112233".into(),
+            vec![(
+                json!({"id": "p1", "icsUid": "parent-1", "title": "Release"}),
+                None,
+            )],
+            0,
+        );
+        let g2 = (
+            "Home".into(),
+            "#445566".into(),
+            vec![(
+                json!({"id": "c1", "icsUid": "child-1", "title": "Checklist", "done": true}),
+                Some("parent-1".into()),
+            )],
+            0,
+        );
+        let (lists, all_tasks, total_subs, total_done, _) = resolve_subtasks_grouped(vec![g1, g2]);
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0]["name"], "Work");
+        assert_eq!(all_tasks.len(), 2);
+        assert_eq!(total_subs, 1);
+        assert_eq!(total_done, 1);
+        assert_eq!(all_tasks[0]["id"], "p1");
+        assert_eq!(all_tasks[1]["id"], "c1");
+        assert_eq!(all_tasks[1]["parent"], "p1");
     }
 }

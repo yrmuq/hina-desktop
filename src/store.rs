@@ -129,7 +129,146 @@ pub fn is_hidden_project(s: &V, p: &V) -> bool {
     matches!(name, "inbox" | "date") || id == bound(s, "inbox") || id == bound(s, "date")
 }
 
+pub fn has_deleted_ancestor(s: &V, t: &V) -> bool {
+    let by_id: std::collections::HashMap<&str, &V> = rows(s, "tasks")
+        .iter()
+        .map(|row| (txt(row, "id"), row))
+        .collect();
+    let mut cur = txt(t, "parent");
+    for _ in 0..64 {
+        if cur.is_empty() {
+            return false;
+        }
+        let Some(p) = by_id.get(cur) else {
+            return false;
+        };
+        if p["deleted"] == true {
+            return true;
+        }
+        cur = txt(p, "parent");
+    }
+    false
+}
+
+pub fn child_tasks<'a>(s: &'a V, parent_id: &str) -> Vec<&'a V> {
+    let mut out: Vec<&V> = rows(s, "tasks")
+        .iter()
+        .filter(|t| txt(t, "parent") == parent_id && t["deleted"] != true)
+        .collect();
+    out.sort_by(|a, b| {
+        txt(a, "sortOrder")
+            .cmp(txt(b, "sortOrder"))
+            .then_with(|| txt(a, "day").cmp(txt(b, "day")))
+            .then_with(|| txt(a, "title").cmp(txt(b, "title")))
+    });
+    out
+}
+
+#[allow(dead_code)]
+pub fn descendant_ids(s: &V, root_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root_id.to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(root_id.to_owned());
+    while let Some(cur) = stack.pop() {
+        for t in rows(s, "tasks") {
+            if txt(t, "parent") == cur {
+                let cid = txt(t, "id").to_owned();
+                if seen.insert(cid.clone()) {
+                    out.push(cid.clone());
+                    stack.push(cid);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Idempotently promote any legacy inline `subtasks` arrays into real child task rows.
+pub fn migrate_inline_subtasks(s: &mut V) {
+    let Some(tasks) = s.get("tasks").and_then(V::as_array).cloned() else {
+        return;
+    };
+    let mut existing_ids: std::collections::HashSet<String> =
+        tasks.iter().map(|t| txt(t, "id").to_owned()).collect();
+    let mut updated = Vec::with_capacity(tasks.len());
+    let mut extracted = Vec::new();
+    for mut task in tasks {
+        let root_id = txt(&task, "id").to_owned();
+        let proj = task["project"].clone();
+        if let Some(subs) = task
+            .as_object_mut()
+            .and_then(|o| o.remove("subtasks"))
+            .and_then(|v| v.as_array().cloned())
+        {
+            let mut local_ids = std::collections::HashSet::new();
+            local_ids.insert(root_id.clone());
+            for item in subs {
+                let cid = {
+                    let raw = txt(&item, "id");
+                    if raw.is_empty() {
+                        uid()
+                    } else {
+                        raw.to_owned()
+                    }
+                };
+                if !existing_ids.insert(cid.clone()) {
+                    continue;
+                }
+                local_ids.insert(cid.clone());
+                let title = txt(&item, "title").trim();
+                if title.is_empty() {
+                    continue;
+                }
+                let raw_par = txt(&item, "parent");
+                let parent = if !raw_par.is_empty() && local_ids.contains(raw_par) {
+                    raw_par.to_owned()
+                } else {
+                    root_id.clone()
+                };
+                let mut child = json!({
+                    "id": cid,
+                    "project": proj,
+                    "parent": parent,
+                    "title": title,
+                    "done": item["done"] == true,
+                    "sortOrder": if txt(&item, "sortOrder").is_empty() { "n" } else { txt(&item, "sortOrder") },
+                    "rev": 1
+                });
+                for k in [
+                    "day",
+                    "time",
+                    "priority",
+                    "description",
+                    "url",
+                    "fileUrl",
+                    "tags",
+                    "color",
+                ] {
+                    if let Some(val) = item.get(k).filter(|v| !v.is_null()) {
+                        child[k] = val.clone();
+                    }
+                }
+                extracted.push(child);
+            }
+        }
+        updated.push(task);
+    }
+    updated.extend(extracted);
+    s["tasks"] = V::Array(updated);
+}
+
 pub fn route(s: &V, b: &mut V) {
+    // Subtasks inherit their parent's project; never split them via inbox/date routing.
+    if !txt(b, "parent").is_empty() {
+        if let Some(p) = rows(s, "tasks")
+            .iter()
+            .find(|t| txt(t, "id") == txt(b, "parent"))
+        {
+            b["project"] = p["project"].clone();
+        }
+        return;
+    }
     let inbox_id = bound(s, "inbox");
     let date_id = bound(s, "date");
     if txt(b, "day").is_empty() && b["project"] == date_id {
@@ -141,8 +280,8 @@ pub fn route(s: &V, b: &mut V) {
 }
 
 pub fn matches_view(s: &V, t: &V, view: &str, now: &str, next: &str) -> bool {
-    if t["deleted"] == true {
-        return view == "trash";
+    if t["deleted"] == true || has_deleted_ancestor(s, t) {
+        return view == "trash" && (t["deleted"] == true || has_deleted_ancestor(s, t));
     }
     if let Some(tag) = view.strip_prefix("tag:") {
         if t["done"] == true {
@@ -197,11 +336,70 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
         route(s, &mut b);
     }
     let local = s["id"] == "local";
+    let mut cascade_edits: Vec<(Option<V>, V)> = Vec::new();
     let list = s[k].as_array_mut().unwrap();
     let before = list
         .iter()
         .position(|t| t["id"] == b["id"])
         .map(|i| list.remove(i));
+    if !project {
+        // Restore child as top-level if its parent is still trashed.
+        if before.as_ref().is_some_and(|t| t["deleted"] == true)
+            && b["deleted"] != true
+            && !txt(&b, "parent").is_empty()
+            && list
+                .iter()
+                .any(|t| txt(t, "id") == txt(&b, "parent") && t["deleted"] == true)
+        {
+            b.as_object_mut().unwrap().remove("parent");
+        }
+        // Normalize empty parent string away.
+        if b.get("parent").is_some_and(|v| v.as_str() == Some("")) {
+            b.as_object_mut().unwrap().remove("parent");
+        }
+        let moved_proj = before
+            .as_ref()
+            .is_some_and(|old| old["project"] != b["project"]);
+        let trashed_now =
+            b["deleted"] == true && before.as_ref().is_some_and(|old| old["deleted"] != true);
+        let restored_now =
+            before.as_ref().is_some_and(|old| old["deleted"] == true) && b["deleted"] != true;
+        if moved_proj || trashed_now || restored_now {
+            let root_id = txt(&b, "id").to_owned();
+            let mut stack = vec![root_id.clone()];
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(root_id);
+            let mut desc_ids = Vec::new();
+            while let Some(cur) = stack.pop() {
+                for row in list.iter() {
+                    if txt(row, "parent") == cur {
+                        let cid = txt(row, "id").to_owned();
+                        if seen.insert(cid.clone()) {
+                            desc_ids.push(cid.clone());
+                            stack.push(cid);
+                        }
+                    }
+                }
+            }
+            for row in list.iter_mut() {
+                if desc_ids.iter().any(|d| d == txt(row, "id")) {
+                    let prev_child = row.clone();
+                    if moved_proj {
+                        row["project"] = b["project"].clone();
+                    }
+                    if trashed_now {
+                        row["deleted"] = json!(true);
+                    }
+                    if restored_now {
+                        row["deleted"] = json!(false);
+                    }
+                    if prev_child != *row {
+                        cascade_edits.push((Some(prev_child), row.clone()));
+                    }
+                }
+            }
+        }
+    }
     if local
         && !project
         && b["daily"] == true
@@ -210,8 +408,9 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
     {
         if let Ok(date) = txt(&b, "day").parse::<NaiveDate>() {
             if let Some(next_date) = repeats::next_after_completion(&b, Local::now().date_naive()) {
+                let succ_id = uid();
                 let mut next = b.clone();
-                next["id"] = json!(uid());
+                next["id"] = json!(succ_id);
                 next["anchorDay"] = json!(b["anchorDay"].as_u64().unwrap_or(date.day() as u64));
                 next["day"] = json!(next_date.to_string());
                 if let Some(rec) = next.get_mut("recurrence").and_then(V::as_object_mut) {
@@ -221,13 +420,43 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
                 let prev = next["completedCount"].as_u64().unwrap_or(0);
                 next["completedCount"] = json!(prev + 1);
                 next.as_object_mut().unwrap().remove("comments");
-                if let Some(items) = next.get_mut("subtasks").and_then(V::as_array_mut) {
-                    for item in items {
-                        item["done"] = json!(false);
+                next["done"] = json!(false);
+                // Clone non-deleted descendant child tasks onto the new recurring occurrence.
+                let orig_root = txt(&b, "id").to_owned();
+                let mut id_map = std::collections::HashMap::new();
+                id_map.insert(orig_root.clone(), succ_id);
+                let mut queue = std::collections::VecDeque::new();
+                queue.push_back(orig_root);
+                let mut cloned = Vec::new();
+                while let Some(cur_par) = queue.pop_front() {
+                    if cloned.len() >= 100 {
+                        break;
+                    }
+                    let new_par = id_map.get(&cur_par).cloned().unwrap_or_default();
+                    let matches: Vec<V> = list
+                        .iter()
+                        .filter(|row| txt(row, "parent") == cur_par && row["deleted"] != true)
+                        .cloned()
+                        .collect();
+                    for mut child in matches {
+                        let old_cid = txt(&child, "id").to_owned();
+                        if id_map.contains_key(&old_cid) {
+                            continue;
+                        }
+                        let new_cid = uid();
+                        id_map.insert(old_cid.clone(), new_cid.clone());
+                        child["id"] = json!(new_cid);
+                        child["parent"] = json!(new_par);
+                        child["project"] = b["project"].clone();
+                        child["done"] = json!(false);
+                        child.as_object_mut().unwrap().remove("comments");
+                        child.as_object_mut().unwrap().remove("icsUid");
+                        cloned.push(child);
+                        queue.push_back(old_cid);
                     }
                 }
-                next["done"] = json!(false);
                 list.push(next);
+                list.extend(cloned);
             }
         }
     }
@@ -236,10 +465,11 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
         if project {
             s["create"].as_array_mut().unwrap().push(b);
         } else {
-            s["pending"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"base": before, "body": b, "mutation": uid()}));
+            let pending = s["pending"].as_array_mut().unwrap();
+            pending.push(json!({"base": before, "body": b, "mutation": uid()}));
+            for (cb, ce) in cascade_edits {
+                pending.push(json!({"base": cb, "body": ce, "mutation": uid()}));
+            }
         }
     }
 }
@@ -332,7 +562,8 @@ impl Store {
     }
 
     pub fn load(&self, id: &str) -> V {
-        self.0
+        let mut s = self
+            .0
             .query_row("SELECT body FROM profiles WHERE id=?1", [id], |r| {
                 r.get::<_, Vec<u8>>(0)
             })
@@ -354,7 +585,9 @@ impl Store {
                 } else {
                     json!({"id": id, "projects": [], "tasks": [], "pending": [], "create": []})
                 }
-            })
+            });
+        migrate_inline_subtasks(&mut s);
+        s
     }
 
     pub fn save(&self, s: &V) -> bool {
@@ -690,6 +923,7 @@ pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
     projects.extend(create.iter().cloned());
     s["projects"] = json!(projects);
     s["tasks"] = json!(tasks);
+    migrate_inline_subtasks(&mut s);
     s
 }
 
@@ -793,5 +1027,67 @@ mod tests {
             json!([{"id": "a", "title": "draft"}, {"id": "c", "project": "p"}])
         );
         assert_eq!(out["versions"], reply["versions"]);
+    }
+    #[test]
+    fn full_subtasks_migrate_inherit_and_cascade() {
+        let mut s = empty();
+        s["projects"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "p2", "name": "Other", "icon": "", "sortOrder": "c"}));
+        s["tasks"] = json!([{
+            "id": "root",
+            "project": "inbox",
+            "title": "Trip",
+            "subtasks": [{"id": "c1", "title": "Pack", "done": true, "day": "2026-12-22"}]
+        }]);
+        migrate_inline_subtasks(&mut s);
+        assert_eq!(rows(&s, "tasks").len(), 2);
+        assert!(rows(&s, "tasks")[0].get("subtasks").is_none());
+        assert_eq!(rows(&s, "tasks")[1]["parent"], "root");
+        assert_eq!(rows(&s, "tasks")[1]["project"], "inbox");
+        // Dating a subtask keeps its parent's project (does not split into date project).
+        let mut dated_child = rows(&s, "tasks")[1].clone();
+        dated_child["day"] = json!("2026-12-23");
+        apply(&mut s, dated_child, false);
+        assert_eq!(
+            rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["project"],
+            "inbox"
+        );
+        // Moving parent cascades to child.
+        let mut moved_root = rows(&s, "tasks")
+            .iter()
+            .find(|t| t["id"] == "root")
+            .unwrap()
+            .clone();
+        moved_root["project"] = json!("p2");
+        apply(&mut s, moved_root, false);
+        assert_eq!(
+            rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["project"],
+            "p2"
+        );
+        // Trashing parent cascades to child; restoring restores child.
+        let mut trashed = rows(&s, "tasks")
+            .iter()
+            .find(|t| t["id"] == "root")
+            .unwrap()
+            .clone();
+        trashed["deleted"] = json!(true);
+        apply(&mut s, trashed, false);
+        assert_eq!(
+            rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["deleted"],
+            true
+        );
+        let mut restored = rows(&s, "tasks")
+            .iter()
+            .find(|t| t["id"] == "root")
+            .unwrap()
+            .clone();
+        restored["deleted"] = json!(false);
+        apply(&mut s, restored, false);
+        assert_eq!(
+            rows(&s, "tasks").iter().find(|t| t["id"] == "c1").unwrap()["deleted"],
+            false
+        );
     }
 }
