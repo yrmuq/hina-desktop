@@ -117,6 +117,9 @@ const ALL_WEBHOOK_EVENTS: &[&str] = &[
     "task.deleted",
     "task.restored",
     "comment.added",
+    "project.created",
+    "project.updated",
+    "project.shared",
 ];
 const MONTH_SHORT_EN: &[&str] = &[
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -392,6 +395,10 @@ impl Hina {
         .detach();
         let focus_handle = cx.focus_handle();
 
+        let initial_user_color = state["preferences"]["userColor"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
         let mut app = Self {
             store,
             local_cfg,
@@ -443,7 +450,7 @@ impl Hina {
             member_target_actor: None,
             invite_color: String::new(),
             server_info: String::new(),
-            user_color: String::new(),
+            user_color: initial_user_color,
             last_cursor: -1,
             recovery_remaining: 0,
             autostart,
@@ -605,6 +612,9 @@ impl Hina {
                             h.info_banner = h.t(171).to_owned();
                         }
                         let mut updated = reconcile(h.state.clone(), &reply, n, p);
+                        if let Some(uc) = updated["preferences"]["userColor"].as_str() {
+                            h.user_color = uc.to_owned();
+                        }
                         notifications::events(&mut updated, &reply, h.is_ru());
                         let next_pending = rows(&updated, "pending").len();
                         let next_create = rows(&updated, "create").len();
@@ -648,6 +658,9 @@ impl Hina {
                 if let Some(s) = res.0 {
                     h.sessions_list = rows(&s, "sessions").to_vec();
                     h.recovery_remaining = s["recoveryCodesRemaining"].as_i64().unwrap_or(0);
+                    if h.recovery_remaining <= 2 && h.info_banner.is_empty() {
+                        h.info_banner = format!("{} ({})", h.t(189), h.recovery_remaining);
+                    }
                 }
                 if let Some(g) = res.1 {
                     h.grants_list = rows(&g, "grants").to_vec();
@@ -1430,33 +1443,38 @@ impl Hina {
                 }
             }
             "move_proj_up" | "move_proj_down" => {
-                let mut top: Vec<V> = rows(&self.state, "projects")
+                let target_parent = rows(&self.state, "projects")
+                    .iter()
+                    .find(|p| txt(p, "id") == id)
+                    .map(|p| txt(p, "parent").to_owned())
+                    .unwrap_or_default();
+                let mut siblings: Vec<V> = rows(&self.state, "projects")
                     .iter()
                     .filter(|p| {
                         !is_hidden_project(&self.state, p)
                             && p["deleted"] != true
                             && p["archived"] != true
-                            && p["parent"].as_str().unwrap_or("").is_empty()
+                            && txt(p, "parent") == target_parent
                     })
                     .cloned()
                     .collect();
-                top.sort_by(|a, b| {
+                siblings.sort_by(|a, b| {
                     txt(a, "sortOrder")
                         .cmp(txt(b, "sortOrder"))
                         .then_with(|| txt(a, "name").cmp(txt(b, "name")))
                 });
-                if let Some(pos) = top.iter().position(|p| txt(p, "id") == id) {
+                if let Some(pos) = siblings.iter().position(|p| txt(p, "id") == id) {
                     let to = if op == "move_proj_up" {
                         pos.saturating_sub(1)
                     } else {
-                        (pos + 1).min(top.len().saturating_sub(1))
+                        (pos + 1).min(siblings.len().saturating_sub(1))
                     };
                     if to != pos {
-                        let moved = top.remove(pos);
-                        top.insert(to, moved);
+                        let moved = siblings.remove(pos);
+                        siblings.insert(to, moved);
                         let mut updates = Vec::new();
                         let mut s = self.state.clone();
-                        for (idx, p) in top.iter().enumerate() {
+                        for (idx, p) in siblings.iter().enumerate() {
                             let pid = txt(p, "id").to_owned();
                             let ord = format!("{idx:04}");
                             updates.push((pid.clone(), ord.clone()));
@@ -1969,6 +1987,14 @@ impl Hina {
                         })
                         .detach();
                 }
+                self.last_cursor = -1;
+                self.server_info.clear();
+                self.user_color.clear();
+                self.sessions_list.clear();
+                self.grants_list.clear();
+                self.webhooks_list.clear();
+                self.recovery_remaining = 0;
+                self.member_target_actor = None;
                 self.store.select("local");
                 self.state = self.store.load("local");
                 self.view = "today".into();
@@ -1976,6 +2002,14 @@ impl Hina {
             }
             "local" if !self.busy => {
                 self.session = None;
+                self.last_cursor = -1;
+                self.server_info.clear();
+                self.user_color.clear();
+                self.sessions_list.clear();
+                self.grants_list.clear();
+                self.webhooks_list.clear();
+                self.recovery_remaining = 0;
+                self.member_target_actor = None;
                 self.store.select("local");
                 self.state = self.store.load("local");
                 self.view = "today".into();
@@ -2313,6 +2347,11 @@ impl Hina {
             }
             "member_color" => {
                 self.member_prefs_draft["color"] = json!(id);
+            }
+            "member_role" => {
+                if matches!(id, "editor" | "viewer") {
+                    self.member_prefs_draft["role"] = json!(id);
+                }
             }
             "save_member_prefs" if !self.busy => {
                 if let Some(mut session) = self.session.clone() {
@@ -3013,11 +3052,16 @@ impl Hina {
 
         for p in top_projects {
             let pid = txt(p, "id");
-            let children: Vec<&V> = all_projects
+            let mut children: Vec<&V> = all_projects
                 .iter()
                 .copied()
                 .filter(|c| c["parent"] == pid)
                 .collect();
+            children.sort_by(|a, b| {
+                txt(a, "sortOrder")
+                    .cmp(txt(b, "sortOrder"))
+                    .then_with(|| txt(a, "name").cmp(txt(b, "name")))
+            });
             let collapsed = self.collapsed_projects.contains(pid);
             let cnt = self.nav_count(pid, now, next);
             let is_sel = self.screen == "list" && self.view == pid;
@@ -3088,7 +3132,28 @@ impl Hina {
                     if !cicon.is_empty() {
                         ch_row = ch_row.child(emoji_span(cicon.to_owned(), 15.));
                     }
-                    ch_row = ch_row.child(txt(ch, "name").to_owned());
+                    let cup = format!("move_proj_up:{cid}");
+                    let cdn = format!("move_proj_down:{cid}");
+                    ch_row = ch_row
+                        .child(div().flex_1().min_w_0().child(txt(ch, "name").to_owned()))
+                        .child(
+                            div()
+                                .id(SharedString::from(cup.clone()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child("↑")
+                                .on_click(cx.listener(move |h, _, w, cx| h.act(&cup, w, cx))),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(cdn.clone()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child("↓")
+                                .on_click(cx.listener(move |h, _, w, cx| h.act(&cdn, w, cx))),
+                        );
                     menu = menu.child(self.drawer_row(
                         &format!("nav:{cid}"),
                         ch_sel,
@@ -4762,6 +4827,17 @@ impl Render for Hina {
                 if !txt(t, "time").is_empty() {
                     meta_items.push(div().child(txt(t, "time").to_owned()));
                 }
+                let c_at = txt(t, "completedAt");
+                if done && !c_at.is_empty() {
+                    meta_items.push(div().child(format!(
+                        "✓ {}",
+                        c_at.chars().take(16).collect::<String>().replace('T', " ")
+                    )));
+                }
+                let c_cnt = t["completedCount"].as_u64().unwrap_or(0);
+                if c_cnt > 0 {
+                    meta_items.push(div().child(format!("↻{c_cnt}")));
+                }
                 let proj_id = txt(t, "project");
                 if !matches!(proj_id, "inbox" | "date") && proj_id != self.view {
                     let (p_icon, p_name) = self.nav_parts(proj_id);
@@ -5318,6 +5394,33 @@ impl Render for Hina {
                                 form = form.child(mrow);
                             }
                             let mut nt = row().flex_wrap().gap_1();
+                            if is_owner && self.member_target_actor.is_some() {
+                                let cur_role = txt(&self.member_prefs_draft, "role");
+                                form = form.child(
+                                    row()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(self.t(190).to_owned()),
+                                        )
+                                        .child(self.btn(
+                                            "member_role:editor",
+                                            self.t(187).to_owned(),
+                                            cur_role != "viewer",
+                                            pal,
+                                            cx,
+                                        ))
+                                        .child(self.btn(
+                                            "member_role:viewer",
+                                            self.t(188).to_owned(),
+                                            cur_role == "viewer",
+                                            pal,
+                                            cx,
+                                        )),
+                                );
+                            }
                             for (k, lid) in [
                                 ("notifyCreate", 160),
                                 ("notifyEdit", 161),

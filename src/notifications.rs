@@ -1,6 +1,136 @@
 use crate::store::{rows, txt};
-use chrono::{Local, NaiveDateTime, TimeZone};
+use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone};
 use serde_json::{Value as V, json};
+
+fn parse_fixed_offset(zone: &str) -> Option<FixedOffset> {
+    if matches!(zone, "UTC" | "GMT" | "Z" | "Etc/UTC" | "Etc/GMT") {
+        return FixedOffset::east_opt(0);
+    }
+    let (sign, rest) = if let Some(r) = zone.strip_prefix('+') {
+        (1i32, r)
+    } else if let Some(r) = zone.strip_prefix('-') {
+        (-1i32, r)
+    } else {
+        return None;
+    };
+    let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() == 4 {
+        rest.split_at(2)
+    } else if rest.len() == 2 {
+        (rest, "0")
+    } else {
+        return None;
+    };
+    let h: i32 = hh.parse().ok()?;
+    let m: i32 = mm.parse().ok()?;
+    if h > 18 || m >= 60 {
+        return None;
+    }
+    FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+}
+
+fn tzif_offset_for_local(zone: &str, due_local: NaiveDateTime) -> Option<i32> {
+    if zone.is_empty()
+        || zone.starts_with('/')
+        || zone.contains("..")
+        || !zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
+    {
+        return None;
+    }
+    let data = std::fs::read(format!("/usr/share/zoneinfo/{zone}")).ok()?;
+    if data.len() < 44 || &data[0..4] != b"TZif" {
+        return None;
+    }
+    let ver = data[4];
+    let rd_u32 = |pos: usize| -> Option<usize> {
+        let b: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(b) as usize)
+    };
+    let v1_isut = rd_u32(20)?;
+    let v1_isstd = rd_u32(24)?;
+    let v1_leap = rd_u32(28)?;
+    let v1_time = rd_u32(32)?;
+    let v1_type = rd_u32(36)?;
+    let v1_char = rd_u32(40)?;
+    let (hdr, t_size) = if ver >= b'2' {
+        let v1_end = 44 + v1_time * 5 + v1_type * 6 + v1_char + v1_leap * 8 + v1_isstd + v1_isut;
+        if data.len() < v1_end + 44 || &data[v1_end..v1_end + 4] != b"TZif" {
+            (0usize, 4usize)
+        } else {
+            (v1_end, 8usize)
+        }
+    } else {
+        (0usize, 4usize)
+    };
+    let time_cnt = rd_u32(hdr + 32)?;
+    let type_cnt = rd_u32(hdr + 36)?;
+    let body = hdr + 44;
+    let trans_times_end = body + time_cnt * t_size;
+    let trans_types_end = trans_times_end + time_cnt;
+    let ttinfo_end = trans_types_end + type_cnt * 6;
+    if data.len() < ttinfo_end || type_cnt == 0 {
+        return None;
+    }
+    let read_tt_off = |idx: usize| -> Option<i32> {
+        let pos = trans_types_end + idx * 6;
+        let b: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+        Some(i32::from_be_bytes(b))
+    };
+    let read_trans = |idx: usize| -> Option<i64> {
+        let pos = body + idx * t_size;
+        if t_size == 8 {
+            let b: [u8; 8] = data.get(pos..pos + 8)?.try_into().ok()?;
+            Some(i64::from_be_bytes(b))
+        } else {
+            let b: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+            Some(i32::from_be_bytes(b) as i64)
+        }
+    };
+    let local_naive_utc = due_local.and_utc().timestamp();
+    let mut chosen_type = 0usize;
+    for i in 0..time_cnt {
+        let tr_utc = read_trans(i)?;
+        let ti = *data.get(trans_types_end + i)? as usize;
+        let off = read_tt_off(ti)? as i64;
+        if tr_utc + off <= local_naive_utc {
+            chosen_type = ti;
+        } else {
+            break;
+        }
+    }
+    read_tt_off(chosen_type)
+}
+
+fn resolve_due_timestamp(due: NaiveDateTime, zone: &str) -> Option<i64> {
+    let z = zone.trim();
+    if z.is_empty() {
+        return Local
+            .from_local_datetime(&due)
+            .earliest()
+            .map(|d| d.timestamp());
+    }
+    if let Some(off) = parse_fixed_offset(z) {
+        return off
+            .from_local_datetime(&due)
+            .earliest()
+            .map(|d| d.timestamp());
+    }
+    if let Some(secs) = tzif_offset_for_local(z, due) {
+        if let Some(off) = FixedOffset::east_opt(secs) {
+            return off
+                .from_local_datetime(&due)
+                .earliest()
+                .map(|d| d.timestamp());
+        }
+    }
+    Local
+        .from_local_datetime(&due)
+        .earliest()
+        .map(|d| d.timestamp())
+}
 
 fn send(body: String) {
     // No shell, no markup or command-line options from project members.
@@ -60,6 +190,10 @@ pub fn events(state: &mut V, reply: &V, ru: bool) {
             ("comment", false) => "commented on",
             ("trash", true) => "удалил(а)",
             ("trash", false) => "deleted",
+            ("restore", true) => "восстановил(а)",
+            ("restore", false) => "restored",
+            ("invite", true) => "пригласил(а) в проект",
+            ("invite", false) => "invited to project",
             ("edit", true) => "изменил(а)",
             ("edit", false) => "updated",
             _ => continue,
@@ -120,12 +254,12 @@ pub fn reminders(state: &mut V) -> bool {
         else {
             continue;
         };
-        let Some(local) = Local.from_local_datetime(&due).earliest() else {
+        let Some(local_ts) = resolve_due_timestamp(due, txt(t, "zone")) else {
             continue;
         };
         let id = txt(t, "id");
         for min in offsets {
-            let stamp = local.timestamp() - min * 60;
+            let stamp = local_ts - min * 60;
             let key = format!("{id}:{min}");
             if stamp <= now && now - stamp < 3600 {
                 if state["alerts"][&key] != stamp {
@@ -145,4 +279,18 @@ pub fn reminders(state: &mut V) -> bool {
     let changed = state["alerts"] != V::Object(fresh.clone());
     state["alerts"] = V::Object(fresh);
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_utc_and_fixed_offset_zones() {
+        let due = NaiveDateTime::parse_from_str("2026-06-15T12:00", "%Y-%m-%dT%H:%M").unwrap();
+        let utc_ts = resolve_due_timestamp(due, "UTC").unwrap();
+        let msk_ts = resolve_due_timestamp(due, "+03:00").unwrap();
+        assert_eq!(utc_ts - msk_ts, 3 * 3600);
+        assert!(resolve_due_timestamp(due, "../etc/passwd").is_some());
+    }
 }
