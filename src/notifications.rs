@@ -21,6 +21,7 @@ pub fn events(state: &mut V, reply: &V, ru: bool) {
     let last = state["lastEvent"].as_i64();
     let mut latest = last.unwrap_or(0);
     let mut notices = Vec::new();
+    let me = txt(state, "login");
     for event in rows(reply, "events") {
         let seq = event["id"].as_i64().unwrap_or(0);
         latest = latest.max(seq);
@@ -28,6 +29,28 @@ pub fn events(state: &mut V, reply: &V, ru: bool) {
             continue;
         }
         let action = txt(event, "action");
+        let proj_id = txt(event, "project");
+        let member_pref_key = match action {
+            "create" => Some("notifyCreate"),
+            "edit" => Some("notifyEdit"),
+            "trash" | "restore" => Some("notifyDelete"),
+            "complete" => Some("notifyComplete"),
+            "comment" => Some("notifyComment"),
+            "invite" => Some("notifyInvite"),
+            _ => None,
+        };
+        if let (Some(pref_key), false) = (member_pref_key, me.is_empty()) {
+            let muted = rows(state, "projects")
+                .iter()
+                .find(|p| txt(p, "id") == proj_id)
+                .and_then(|p| p["members"].as_array())
+                .and_then(|ms| ms.iter().find(|m| txt(m, "login") == me))
+                .and_then(|m| m[pref_key].as_bool())
+                == Some(false);
+            if muted {
+                continue;
+            }
+        }
         let verb = match (action, ru) {
             ("complete", true) => "выполнил(а)",
             ("complete", false) => "completed",

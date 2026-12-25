@@ -219,6 +219,11 @@ struct Hina {
     wh_project_ids: HashSet<String>,
     wh_events: HashSet<String>,
     member_prefs_draft: V,
+    member_target_actor: Option<String>,
+    invite_color: String,
+    server_info: String,
+    user_color: String,
+    last_cursor: i64,
     recovery_remaining: i64,
     autostart: bool,
     quick_add_mode: bool,
@@ -269,6 +274,47 @@ impl Hina {
                     .is_err()
                 {
                     break;
+                }
+            }
+        })
+        .detach();
+
+        // Live long-poll watch loop (falls back cleanly to 30s timer when offline or disconnected).
+        cx.spawn(async move |this, cx| {
+            loop {
+                let pair = this
+                    .update(cx, |h, _| {
+                        h.session
+                            .clone()
+                            .map(|s| (s, h.last_cursor, txt(&h.state, "id").to_owned()))
+                    })
+                    .ok()
+                    .flatten();
+                let Some((mut session, cursor, profile)) = pair else {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    continue;
+                };
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if session.renew(&profile).is_err() {
+                            return None;
+                        }
+                        session
+                            .call("watch", &json!({"cursor": cursor}))
+                            .ok()
+                            .and_then(|v| v["changed"].as_bool())
+                    })
+                    .await;
+                if changed == Some(true) {
+                    let _ = this.update(cx, |h, cx| {
+                        h.sync(cx);
+                        cx.notify();
+                    });
+                } else if changed.is_none() {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(10))
+                        .await;
                 }
             }
         })
@@ -394,6 +440,11 @@ impl Hina {
             wh_project_ids: HashSet::new(),
             wh_events: ALL_WEBHOOK_EVENTS.iter().map(|s| (*s).to_owned()).collect(),
             member_prefs_draft: json!({}),
+            member_target_actor: None,
+            invite_color: String::new(),
+            server_info: String::new(),
+            user_color: String::new(),
+            last_cursor: -1,
             recovery_remaining: 0,
             autostart,
             quick_add_mode,
@@ -547,6 +598,9 @@ impl Hina {
                 match result {
                     Ok(reply) => {
                         h.message.clear();
+                        if let Some(c) = reply["cursor"].as_i64() {
+                            h.last_cursor = c;
+                        }
                         if reply["protocolVersion"].as_u64().is_some_and(|v| v > 2) {
                             h.info_banner = h.t(171).to_owned();
                         }
@@ -586,7 +640,8 @@ impl Hina {
                     let sessions = session.call_method("GET", "sessions", None).ok();
                     let grants = session.call_method("GET", "grants", None).ok();
                     let webhooks = session.call_method("GET", "webhooks", None).ok();
-                    (sessions, grants, webhooks)
+                    let info = session.call_method("GET", "info", None).ok();
+                    (sessions, grants, webhooks, info)
                 })
                 .await;
             let _ = this.update(cx, |h, cx| {
@@ -599,6 +654,10 @@ impl Hina {
                 }
                 if let Some(w) = res.2 {
                     h.webhooks_list = rows(&w, "webhooks").to_vec();
+                }
+                if let Some(inf) = res.3 {
+                    h.server_info =
+                        format!("v{} · ID {}", txt(&inf, "version"), txt(&inf, "serverId"));
                 }
                 cx.notify();
             });
@@ -648,6 +707,7 @@ impl Hina {
         let max_ph = self.t(51).to_owned();
         let mdays_ph = self.t(148).to_owned();
         let mwds_ph = self.t(149).to_owned();
+        let zone_ph = self.t(178).to_owned();
         let mdays_val = b["recurrence"]["monthlyDays"]
             .as_array()
             .map(|a| {
@@ -688,6 +748,7 @@ impl Hina {
                 (&max_ph, &rec_max, false),                // 15
                 (&mdays_ph, &mdays_val, false),            // 16
                 (&mwds_ph, &mwds_val, false),              // 17
+                (&zone_ph, txt(&b, "zone"), false),        // 18
             ],
             win,
             cx,
@@ -717,6 +778,8 @@ impl Hina {
         let s_def_time = self.t(116).to_owned();
         let s_wh_name = self.t(152).to_owned();
         let s_wh_url = self.t(153).to_owned();
+        let s_tok_days = self.t(173).to_owned();
+        let s_regen_totp = self.t(75).to_owned();
 
         self.fields(
             &[
@@ -732,6 +795,8 @@ impl Hina {
                 (&s_def_time, &rem_time, false), // 9 default reminder time
                 (&s_wh_name, "", false),         // 10 webhook name
                 (&s_wh_url, "https://", false),  // 11 webhook url
+                (&s_tok_days, "90", false),      // 12 token TTL days
+                (&s_regen_totp, "", false),      // 13 TOTP for recovery code regen
             ],
             win,
             cx,
@@ -980,6 +1045,21 @@ impl Hina {
         b["tags"] = json!(tags_raw);
         b["url"] = json!(url_str);
         b["fileUrl"] = json!(file_url);
+        let zone_str = self.field(18, cx).trim().to_owned();
+        if !zone_str.is_empty() {
+            if zone_str.len() > 64
+                || !zone_str
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'/' | b'_' | b'+' | b'-'))
+            {
+                self.message = "HINA-DESK04 Invalid timezone name".into();
+                cx.notify();
+                return;
+            }
+            b["zone"] = json!(zone_str);
+        } else if let Some(o) = b.as_object_mut() {
+            o.remove("zone");
+        }
         let mut rems: Vec<u64> = b["reminders"]
             .as_array()
             .map(|a| a.iter().filter_map(V::as_u64).collect())
@@ -1320,6 +1400,170 @@ impl Hina {
                 }
                 self.info_banner = format!("{}: {count}", self.t(141));
             }
+            "purge_task" => {
+                let tid = id.to_owned();
+                let mut s = self.state.clone();
+                let descs = descendant_ids(&s, &tid);
+                if let Some(arr) = s["tasks"].as_array_mut() {
+                    arr.retain(|t| {
+                        let x = txt(t, "id");
+                        x != tid && !descs.iter().any(|d| d == x)
+                    });
+                }
+                self.save(s);
+                if let Some(mut session) = self.session.clone() {
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.spawn(async move |this, cx| {
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let _ = session.renew(&profile);
+                                session.call_method("DELETE", &format!("trash/{tid}"), None)
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            h.sync(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            "move_proj_up" | "move_proj_down" => {
+                let mut top: Vec<V> = rows(&self.state, "projects")
+                    .iter()
+                    .filter(|p| {
+                        !is_hidden_project(&self.state, p)
+                            && p["deleted"] != true
+                            && p["archived"] != true
+                            && p["parent"].as_str().unwrap_or("").is_empty()
+                    })
+                    .cloned()
+                    .collect();
+                top.sort_by(|a, b| {
+                    txt(a, "sortOrder")
+                        .cmp(txt(b, "sortOrder"))
+                        .then_with(|| txt(a, "name").cmp(txt(b, "name")))
+                });
+                if let Some(pos) = top.iter().position(|p| txt(p, "id") == id) {
+                    let to = if op == "move_proj_up" {
+                        pos.saturating_sub(1)
+                    } else {
+                        (pos + 1).min(top.len().saturating_sub(1))
+                    };
+                    if to != pos {
+                        let moved = top.remove(pos);
+                        top.insert(to, moved);
+                        let mut updates = Vec::new();
+                        let mut s = self.state.clone();
+                        for (idx, p) in top.iter().enumerate() {
+                            let pid = txt(p, "id").to_owned();
+                            let ord = format!("{idx:04}");
+                            updates.push((pid.clone(), ord.clone()));
+                            if let Some(arr) = s["projects"].as_array_mut() {
+                                if let Some(slot) = arr.iter_mut().find(|x| txt(x, "id") == pid) {
+                                    slot["sortOrder"] = json!(ord);
+                                }
+                            }
+                        }
+                        self.save(s);
+                        if let Some(mut session) = self.session.clone() {
+                            let profile = txt(&self.state, "id").to_owned();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = session.renew(&profile);
+                                    for (pid, ord) in updates {
+                                        let _ = session.call_method(
+                                            "PATCH",
+                                            &format!("projects/{pid}"),
+                                            Some(&json!({"sortOrder": ord})),
+                                        );
+                                    }
+                                })
+                                .detach();
+                        }
+                    }
+                }
+            }
+            "user_color" => {
+                self.user_color = id.to_owned();
+                if let Some(mut session) = self.session.clone() {
+                    let color = id.to_owned();
+                    let profile = txt(&self.state, "id").to_owned();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = session.renew(&profile);
+                            let _ = session.call_method(
+                                "PATCH",
+                                "preferences",
+                                Some(&json!({"userColor": color})),
+                            );
+                        })
+                        .detach();
+                }
+            }
+            "regen_recovery_codes" if !self.busy => {
+                if let Some(mut session) = self.session.clone() {
+                    let code = self.field(13, cx).trim().to_owned();
+                    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                        self.message = "HINA-DESK04 Enter 6-digit TOTP code".into();
+                        cx.notify();
+                        return;
+                    }
+                    let profile = txt(&self.state, "id").to_owned();
+                    self.busy = true;
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                session.renew(&profile)?;
+                                session.call("account/recovery-codes", &json!({"code": code}))
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            h.busy = false;
+                            match res {
+                                Ok(r) => {
+                                    let codes: Vec<&str> = r["recoveryCodes"]
+                                        .as_array()
+                                        .map(|a| a.iter().filter_map(V::as_str).collect())
+                                        .unwrap_or_default();
+                                    h.info_banner = format!("{} {}", h.t(114), codes.join("  "));
+                                    h.load_account_extras(cx);
+                                }
+                                Err(e) => h.message = e,
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            "revoke_all_grants" if !self.busy => {
+                if let Some(mut session) = self.session.clone() {
+                    let profile = txt(&self.state, "id").to_owned();
+                    self.busy = true;
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                session.renew(&profile)?;
+                                session.call("grants", &json!({"revoke": true}))
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            h.busy = false;
+                            if let Err(e) = res {
+                                h.message = e;
+                            } else {
+                                h.load_account_extras(cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
             "undo_last" => {
                 if let Some((_, prev, was_online_recurring)) = self.last_undo.take() {
                     if was_online_recurring {
@@ -1530,6 +1774,13 @@ impl Hina {
                     let name = self.field(6, cx).trim().to_owned();
                     let profile = txt(&self.state, "id").to_owned();
                     let never = self.token_never_expires;
+                    let custom_days: i64 = self
+                        .field(12, cx)
+                        .trim()
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|&d| (1..=365).contains(&d))
+                        .unwrap_or(90);
                     let all_p = self.token_all_projects;
                     let proj_ids: Vec<String> = self.token_project_ids.iter().cloned().collect();
                     let perms: Vec<String> = self.token_permissions.iter().cloned().collect();
@@ -1561,7 +1812,7 @@ impl Hina {
                                 if never {
                                     payload["neverExpires"] = json!(true);
                                 } else {
-                                    payload["expiresInDays"] = json!(90);
+                                    payload["expiresInDays"] = json!(custom_days);
                                 }
                                 session.call("grants", &payload)
                             })
@@ -1987,6 +2238,8 @@ impl Hina {
             "share" => {
                 self.screen = "share".into();
                 self.selected_task_id = None;
+                self.member_target_actor = None;
+                self.invite_color.clear();
                 let me = txt(&self.state, "login");
                 let existing = rows(&self.state, "projects")
                     .iter()
@@ -2009,6 +2262,51 @@ impl Hina {
                 let ph = self.t(110).to_owned();
                 self.fields(&[(&ph, "", false)], win, cx);
             }
+            "invite_color" => {
+                self.invite_color = id.to_owned();
+            }
+            "select_member_target" => {
+                if let Some(m) = rows(&self.state, "projects")
+                    .iter()
+                    .find(|p| p["id"] == self.view)
+                    .and_then(|p| p["members"].as_array())
+                    .and_then(|ms| ms.iter().find(|m| txt(m, "id") == id))
+                    .cloned()
+                {
+                    self.member_target_actor = Some(id.to_owned());
+                    self.member_prefs_draft = m;
+                }
+            }
+            "remove_member" if !self.busy => {
+                if let Some(mut session) = self.session.clone() {
+                    let request = json!({
+                        "project": self.view,
+                        "share": id,
+                        "remove": true
+                    });
+                    let profile = txt(&self.state, "id").to_owned();
+                    self.busy = true;
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                session.renew(&profile)?;
+                                session.call("projects", &request)
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            h.busy = false;
+                            if let Err(e) = res {
+                                h.message = e;
+                            } else {
+                                h.sync(cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
             "toggle_member_notify" => {
                 let cur = self.member_prefs_draft[id].as_bool().unwrap_or(true);
                 self.member_prefs_draft[id] = json!(!cur);
@@ -2019,7 +2317,10 @@ impl Hina {
             "save_member_prefs" if !self.busy => {
                 if let Some(mut session) = self.session.clone() {
                     let pid = self.view.clone();
-                    let body = self.member_prefs_draft.clone();
+                    let mut body = self.member_prefs_draft.clone();
+                    if let Some(actor_id) = &self.member_target_actor {
+                        body["actor"] = json!(actor_id);
+                    }
                     let profile = txt(&self.state, "id").to_owned();
                     self.busy = true;
                     cx.spawn(async move |this, cx| {
@@ -2051,11 +2352,14 @@ impl Hina {
             }
             "invite" if !self.busy => {
                 if let Some(mut session) = self.session.clone() {
-                    let request = json!({
+                    let mut request = json!({
                         "project": self.view,
                         "share": self.field(0, cx),
                         "account": self.state["id"]
                     });
+                    if !self.invite_color.is_empty() {
+                        request["color"] = json!(self.invite_color);
+                    }
                     self.busy = true;
                     cx.spawn(async move |this, cx| {
                         let profile = txt(&request, "account").to_owned();
@@ -2086,11 +2390,20 @@ impl Hina {
             "project" | "subproject" => {
                 self.screen = op.into();
                 self.selected_task_id = None;
-                self.draft = json!({"icon": "📂", "color": ""});
+                self.draft = json!({"icon": "📂", "color": "", "description": ""});
                 self.emoji_query.clear();
                 let name_ph = self.t(28).to_owned();
                 let eq_ph = self.t(109).to_owned();
-                self.fields(&[(&name_ph, "", false), (&eq_ph, "", false)], win, cx);
+                let desc_ph = self.t(177).to_owned();
+                self.fields(
+                    &[
+                        (&name_ph, "", false),
+                        (&eq_ph, "", false),
+                        (&desc_ph, "", false),
+                    ],
+                    win,
+                    cx,
+                );
             }
             "edit_project" => {
                 if let Some(p) = rows(&self.state, "projects")
@@ -2101,12 +2414,18 @@ impl Hina {
                     self.screen = "edit_project".into();
                     self.selected_task_id = None;
                     let cur_name = txt(&p, "name").to_owned();
+                    let cur_desc = txt(&p, "description").to_owned();
                     self.draft = p;
                     self.emoji_query.clear();
                     let name_ph = self.t(28).to_owned();
                     let eq_ph = self.t(109).to_owned();
+                    let desc_ph = self.t(177).to_owned();
                     self.fields(
-                        &[(&name_ph, &cur_name, false), (&eq_ph, "", false)],
+                        &[
+                            (&name_ph, &cur_name, false),
+                            (&eq_ph, "", false),
+                            (&desc_ph, &cur_desc, false),
+                        ],
                         win,
                         cx,
                     );
@@ -2162,6 +2481,7 @@ impl Hina {
                         }
                     };
                     let color = txt(&self.draft, "color").to_owned();
+                    let description = self.field(2, cx).trim().to_owned();
                     if self.screen == "edit_project" {
                         let pid = txt(&self.draft, "id").to_owned();
                         let mut s = self.state.clone();
@@ -2170,12 +2490,18 @@ impl Hina {
                                 slot["name"] = json!(name);
                                 slot["icon"] = json!(icon);
                                 slot["color"] = json!(color);
+                                slot["description"] = json!(description);
                             }
                         }
                         self.save(s);
                         if let Some(mut session) = self.session.clone() {
                             let profile = txt(&self.state, "id").to_owned();
-                            let body = json!({"name": name, "icon": icon, "color": color});
+                            let body = json!({
+                                "name": name,
+                                "icon": icon,
+                                "color": color,
+                                "description": description
+                            });
                             cx.background_executor()
                                 .spawn(async move {
                                     let _ = session.renew(&profile);
@@ -2193,7 +2519,8 @@ impl Hina {
                             "id": uid(),
                             "name": name,
                             "icon": icon,
-                            "color": color
+                            "color": color,
+                            "description": description
                         });
                         if self.screen == "subproject" {
                             p["parent"] = json!(self.view);
@@ -2673,11 +3000,16 @@ impl Hina {
                 !is_hidden_project(&self.state, p) && p["deleted"] != true && p["archived"] == true
             })
             .collect();
-        let top_projects: Vec<&V> = all_projects
+        let mut top_projects: Vec<&V> = all_projects
             .iter()
             .copied()
             .filter(|p| !p["parent"].is_string() || p["parent"].as_str().unwrap_or("").is_empty())
             .collect();
+        top_projects.sort_by(|a, b| {
+            txt(a, "sortOrder")
+                .cmp(txt(b, "sortOrder"))
+                .then_with(|| txt(a, "name").cmp(txt(b, "name")))
+        });
 
         for p in top_projects {
             let pid = txt(p, "id");
@@ -2710,7 +3042,28 @@ impl Hina {
             if !picon.is_empty() {
                 label_row = label_row.child(emoji_span(picon.to_owned(), 15.));
             }
-            label_row = label_row.child(txt(p, "name").to_owned());
+            let pup = format!("move_proj_up:{pid}");
+            let pdn = format!("move_proj_down:{pid}");
+            label_row = label_row
+                .child(div().flex_1().min_w_0().child(txt(p, "name").to_owned()))
+                .child(
+                    div()
+                        .id(SharedString::from(pup.clone()))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(pal.muted))
+                        .child("↑")
+                        .on_click(cx.listener(move |h, _, w, cx| h.act(&pup, w, cx))),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(pdn.clone()))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(pal.muted))
+                        .child("↓")
+                        .on_click(cx.listener(move |h, _, w, cx| h.act(&pdn, w, cx))),
+                );
 
             menu = menu.child(self.drawer_row(
                 &format!("nav:{pid}"),
@@ -2969,6 +3322,26 @@ impl Hina {
             swatches = swatches.child(dot);
         }
         pane = pane.child(prios).child(swatches);
+        if self.inputs.len() > 18 {
+            pane = pane.child(Input::new(&self.inputs[18]));
+        }
+        let comp_at = txt(&self.draft, "completedAt");
+        let comp_cnt = self.draft["completedCount"].as_u64().unwrap_or(0);
+        if !comp_at.is_empty() || comp_cnt > 0 {
+            let mut info_parts = Vec::new();
+            if !comp_at.is_empty() {
+                info_parts.push(format!("{}: {}", self.t(179), comp_at));
+            }
+            if comp_cnt > 0 {
+                info_parts.push(format!("{}: {comp_cnt}", self.t(180)));
+            }
+            pane = pane.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(info_parts.join(" · ")),
+            );
+        }
 
         // Reminders: list chips + Days / Hours / Minutes + Add button (up to 20)
         if self.inputs.len() > 9 {
@@ -3575,12 +3948,58 @@ impl Hina {
 
         // Active sessions & recovery codes
         if self.session.is_some() {
+            if !self.server_info.is_empty() {
+                view = view.child(div().text_xs().text_color(rgb(pal.muted)).child(format!(
+                    "{}: {}",
+                    self.t(183),
+                    self.server_info
+                )));
+            }
+            let mut ucol_row = row().flex_wrap().gap_1().child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(self.t(176).to_owned()),
+            );
+            for hex in theme::COLOR_SWATCHES {
+                let active = self.user_color == *hex;
+                let k = format!("user_color:{hex}");
+                let mut dot = div()
+                    .id(SharedString::from(k.clone()))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgb(if active { pal.ink } else { pal.border }))
+                    .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
+                if let Some(c) = theme::parse_hex_color(hex) {
+                    dot = dot.bg(rgb(c));
+                } else {
+                    dot = dot.bg(rgb(pal.card_bg));
+                }
+                ucol_row = ucol_row.child(dot);
+            }
+            view = view.child(ucol_row);
             view = view.child(div().font_weight(FontWeight::BOLD).mt_2().child(format!(
                 "{} ({}: {})",
                 self.t(82),
                 self.t(119),
                 self.recovery_remaining
             )));
+            if self.inputs.len() > 13 {
+                view = view.child(
+                    row()
+                        .child(div().w(px(160.)).child(Input::new(&self.inputs[13])))
+                        .child(self.btn(
+                            "regen_recovery_codes",
+                            self.t(175).to_owned(),
+                            false,
+                            pal,
+                            cx,
+                        )),
+                );
+            }
             for s in &self.sessions_list {
                 let sid = txt(s, "id");
                 view = view.child(
@@ -3700,6 +4119,19 @@ impl Hina {
                             )),
                     );
             }
+            if self.inputs.len() > 12 {
+                view = view.child(
+                    row()
+                        .child(div().w(px(130.)).child(Input::new(&self.inputs[12])))
+                        .child(self.btn(
+                            "revoke_all_grants",
+                            self.t(174).to_owned(),
+                            false,
+                            pal,
+                            cx,
+                        )),
+                );
+            }
             for g in &self.grants_list {
                 let gid = txt(g, "id");
                 let exp = if txt(g, "expires").is_empty() {
@@ -3707,15 +4139,53 @@ impl Hina {
                 } else {
                     txt(g, "expires").to_owned()
                 };
+                let scope_lbl = if g["allProjects"] == true {
+                    self.t(120).to_owned()
+                } else {
+                    let names: Vec<String> = g["scopes"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(V::as_str)
+                                .map(|sid| {
+                                    rows(&self.state, "projects")
+                                        .iter()
+                                        .find(|p| txt(p, "id") == sid)
+                                        .map(|p| txt(p, "name").to_owned())
+                                        .unwrap_or_else(|| sid.chars().take(8).collect())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    names.join(", ")
+                };
+                let perms_lbl = g["permissions"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(V::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let used_lbl = txt(g, "lastUsedAt");
+                let mut detail = format!(
+                    "{} [{}] · {} · {}",
+                    txt(g, "name"),
+                    txt(g, "kind"),
+                    scope_lbl,
+                    exp
+                );
+                if !perms_lbl.is_empty() {
+                    detail.push_str(&format!(" · {perms_lbl}"));
+                }
+                if !used_lbl.is_empty() {
+                    detail.push_str(&format!(" · {}: {}", self.t(184), used_lbl));
+                }
                 view = view.child(
                     row()
                         .justify_between()
-                        .child(div().text_sm().child(format!(
-                            "{} [{}] · {}",
-                            txt(g, "name"),
-                            txt(g, "kind"),
-                            exp
-                        )))
+                        .child(div().flex_1().min_w_0().text_xs().child(detail))
                         .child(self.btn(
                             &format!("revoke_grant:{gid}"),
                             self.t(83).to_owned(),
@@ -3796,14 +4266,20 @@ impl Hina {
             }
             for w in &self.webhooks_list {
                 let wid = txt(w, "id");
+                let mut line = format!("{} · {}", txt(w, "name"), txt(w, "url"));
+                if let Some(st) = w["lastStatus"].as_i64() {
+                    line.push_str(&format!(" · HTTP {st}"));
+                }
+                if !txt(w, "lastError").is_empty() {
+                    line.push_str(&format!(" · {}", txt(w, "lastError")));
+                }
+                if !txt(w, "lastTriggeredAt").is_empty() {
+                    line.push_str(&format!(" · {}", txt(w, "lastTriggeredAt")));
+                }
                 view = view.child(
                     row()
                         .justify_between()
-                        .child(div().text_sm().child(format!(
-                            "{} · {}",
-                            txt(w, "name"),
-                            txt(w, "url")
-                        )))
+                        .child(div().flex_1().min_w_0().text_xs().child(line))
                         .child(self.btn(
                             &format!("delete_webhook:{wid}"),
                             self.t(155).to_owned(),
@@ -4452,6 +4928,19 @@ impl Render for Hina {
                     );
                 }
 
+                if self.view == "trash" && self.search.is_empty() {
+                    let pk = format!("purge_task:{id}");
+                    card = card.child(
+                        div()
+                            .id(SharedString::from(pk.clone()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(pal.danger))
+                            .child("×")
+                            .on_click(cx.listener(move |h, _, w, cx| h.act(&pk, w, cx))),
+                    );
+                }
+
                 if is_manual {
                     let up_key = format!("move_task_up:{id}");
                     let dn_key = format!("move_task_down:{id}");
@@ -4756,8 +5245,40 @@ impl Render for Hina {
                     "import"
                 }
                 "share" => {
+                    let mut inv_sw = row().flex_wrap().gap_1().child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(self.t(186).to_owned()),
+                    );
+                    for hex in theme::COLOR_SWATCHES {
+                        let active = self.invite_color == *hex;
+                        let k = format!("invite_color:{hex}");
+                        let mut dot = div()
+                            .id(SharedString::from(k.clone()))
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .border_2()
+                            .border_color(rgb(if active { pal.ink } else { pal.border }))
+                            .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
+                        if let Some(c) = theme::parse_hex_color(hex) {
+                            dot = dot.bg(rgb(c));
+                        } else {
+                            dot = dot.bg(rgb(pal.card_bg));
+                        }
+                        inv_sw = inv_sw.child(dot);
+                    }
+                    form = form.child(inv_sw);
                     if let Some(proj) = &cur_project {
                         let members = proj["members"].as_array().cloned().unwrap_or_default();
+                        let me = txt(&self.state, "login");
+                        let is_owner = txt(proj, "owner")
+                            == self.state["id"]
+                                .as_str()
+                                .and_then(|s| s.split_once('|').map(|x| x.1))
+                                .unwrap_or("");
                         if !members.is_empty() {
                             form = form.child(
                                 div()
@@ -4767,11 +5288,34 @@ impl Render for Hina {
                                     .child(self.t(159).to_owned()),
                             );
                             for m in members {
-                                form = form.child(div().text_sm().child(format!(
-                                    "• {} ({})",
-                                    txt(&m, "login"),
-                                    txt(&m, "role")
-                                )));
+                                let mlogin = txt(&m, "login").to_owned();
+                                let mid = txt(&m, "id").to_owned();
+                                let mut mrow = row().justify_between().child(
+                                    div()
+                                        .text_sm()
+                                        .child(format!("• {mlogin} ({})", txt(&m, "role"))),
+                                );
+                                if is_owner {
+                                    let is_editing =
+                                        self.member_target_actor.as_deref() == Some(mid.as_str());
+                                    mrow = mrow.child(self.btn(
+                                        &format!("select_member_target:{mid}"),
+                                        self.t(182).to_owned(),
+                                        is_editing,
+                                        pal,
+                                        cx,
+                                    ));
+                                    if mlogin != me {
+                                        mrow = mrow.child(self.btn(
+                                            &format!("remove_member:{mlogin}"),
+                                            self.t(181).to_owned(),
+                                            false,
+                                            pal,
+                                            cx,
+                                        ));
+                                    }
+                                }
+                                form = form.child(mrow);
                             }
                             let mut nt = row().flex_wrap().gap_1();
                             for (k, lid) in [
