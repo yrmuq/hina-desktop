@@ -46,8 +46,19 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
                 .map(|p| p.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "hina-desktop".into());
+    let safe_exec = exec
+        .replace('\n', "")
+        .replace('\r', "")
+        .replace('%', "%%")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let quoted_exec = if safe_exec.contains([' ', '\t']) {
+        format!("\"{safe_exec}\"")
+    } else {
+        safe_exec
+    };
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Hina\nExec={exec}\nIcon=io.github.yrmuq.hina\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Hina\nExec={quoted_exec}\nIcon=io.github.yrmuq.hina\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     );
     fs::write(&path, entry).map_err(|_| "HINA-DESK08 Cannot write autostart entry".to_owned())
 }
@@ -97,7 +108,7 @@ pub fn install_user_icon(bytes: &[u8]) {
         });
     if let Some(dir) = data_home.map(|d| d.join("icons/hicolor/256x256/apps")) {
         if fs::create_dir_all(&dir).is_ok() {
-            let _ = fs::write(dir.join("hina.png"), bytes);
+            let _ = fs::write(dir.join("io.github.yrmuq.hina.png"), bytes);
         }
     }
 }

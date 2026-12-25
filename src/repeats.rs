@@ -59,9 +59,66 @@ pub fn parse_weekday(code: &str) -> Option<Weekday> {
     }
 }
 
+pub fn validate_rule(rule: &RecurrenceRule) -> bool {
+    if !matches!(rule.mode.as_str(), "scheduled" | "after_completion") {
+        return false;
+    }
+    if !matches!(
+        rule.freq.as_str(),
+        "daily" | "weekly" | "monthly" | "yearly"
+    ) {
+        return false;
+    }
+    if !(1..=365).contains(&rule.interval) {
+        return false;
+    }
+    if rule.by_weekday.len() > 7 || rule.by_weekday.iter().any(|w| parse_weekday(w).is_none()) {
+        return false;
+    }
+    if rule.monthly_days.len() > 32
+        || rule
+            .monthly_days
+            .iter()
+            .any(|&d| d != -1 && !(1..=31).contains(&d))
+    {
+        return false;
+    }
+    if rule.monthly_weekdays.len() > 35
+        || rule.monthly_weekdays.iter().any(|ow| {
+            ow.nth == 0 || !(-5..=5).contains(&ow.nth) || parse_weekday(&ow.weekday).is_none()
+        })
+    {
+        return false;
+    }
+    if rule.by_month.len() > 12 || rule.by_month.iter().any(|&m| !(1..=12).contains(&m)) {
+        return false;
+    }
+    if let Some(m) = &rule.monthly_mode {
+        if !matches!(m.as_str(), "day_of_month" | "last_day" | "nth_weekday") {
+            return false;
+        }
+        if m == "nth_weekday"
+            && (rule.nth.is_none_or(|n| n == 0 || !(-5..=5).contains(&n))
+                || rule.weekday.as_deref().and_then(parse_weekday).is_none())
+        {
+            return false;
+        }
+    }
+    if let Some(end) = &rule.end_date {
+        if NaiveDate::parse_from_str(end, "%Y-%m-%d").is_err() {
+            return false;
+        }
+    }
+    if rule.max_count.is_some_and(|c| c == 0 || c > 10_000) {
+        return false;
+    }
+    true
+}
+
 pub fn extract_rule(task: &Value) -> Option<RecurrenceRule> {
     if let Some(obj) = task.get("recurrence").filter(|v| v.is_object()) {
-        return serde_json::from_value(obj.clone()).ok();
+        let rule: RecurrenceRule = serde_json::from_value(obj.clone()).ok()?;
+        return validate_rule(&rule).then_some(rule);
     }
     if task["daily"] == true {
         let freq = match task["repeat"].as_str() {
@@ -89,14 +146,14 @@ pub fn extract_rule(task: &Value) -> Option<RecurrenceRule> {
     None
 }
 
-fn days_in_month(year: i32, month: u32) -> u32 {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
-    let next = first.checked_add_months(Months::new(1)).unwrap();
-    (next - first).num_days() as u32
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let next = first.checked_add_months(Months::new(1))?;
+    Some((next - first).num_days() as u32)
 }
 
 fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: i8) -> Option<NaiveDate> {
-    let total = days_in_month(year, month);
+    let total = days_in_month(year, month)?;
     if nth > 0 {
         let first = NaiveDate::from_ymd_opt(year, month, 1)?;
         let first_wd = first.weekday().num_days_from_monday() as i32;
@@ -113,7 +170,7 @@ fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: i8) -> Opt
         let last_wd = last.weekday().num_days_from_monday() as i32;
         let target_wd = weekday.num_days_from_monday() as i32;
         let back = (last_wd - target_wd).rem_euclid(7) as u32;
-        let shift = back + ((-nth - 1) as u32) * 7;
+        let shift = back + ((-i16::from(nth) - 1) as u32) * 7;
         if shift < total {
             NaiveDate::from_ymd_opt(year, month, total - shift)
         } else {
@@ -125,7 +182,9 @@ fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: i8) -> Opt
 }
 
 fn dates_in_month(year: i32, month: u32, anchor: u32, rule: &RecurrenceRule) -> Vec<NaiveDate> {
-    let total = days_in_month(year, month);
+    let Some(total) = days_in_month(year, month) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     if !rule.monthly_days.is_empty() || !rule.monthly_weekdays.is_empty() {
         for &d in &rule.monthly_days {
@@ -238,7 +297,7 @@ fn step_scheduled(current: NaiveDate, anchor: u32, rule: &RecurrenceRule) -> Opt
                 let target = current
                     .with_day(1)?
                     .checked_add_months(Months::new(months))?;
-                let last = days_in_month(target.year(), target.month());
+                let last = days_in_month(target.year(), target.month())?;
                 return target.with_day(anchor.min(last));
             }
             let mut months_list: Vec<u32> = if rule.by_month.is_empty() {

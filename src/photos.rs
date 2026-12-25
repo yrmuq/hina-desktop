@@ -109,6 +109,18 @@ impl Photos {
             .ok_or_else(invalid)
     }
 
+    pub fn rekey_staged(&self, from_profile: &str, to_profile: &str, id: &str) -> Result<String> {
+        let bytes = self.original(from_profile, id)?;
+        let new_id = uid();
+        save(
+            self.1.join(&new_id),
+            &self.0,
+            &format!("{to_profile}|{new_id}"),
+            &bytes,
+        )?;
+        Ok(new_id)
+    }
+
     pub fn prepare(&self, s: &Session, profile: &str, edit: &V) -> Result<V> {
         let mut edit = edit.clone();
         for k in ["base", "body"] {
@@ -138,7 +150,7 @@ impl Photos {
                             "{}/api/v1/uploads/{project}",
                             s.host.trim_end_matches('/')
                         ))
-                        .header("authorization", format!("Bearer {}", s.token))
+                        .header("authorization", format!("Bearer {}", s.access_token()))
                         .send(&bytes[..])
                         .map_err(|_| invalid())?;
                     if !r.status().is_success() {
@@ -173,7 +185,7 @@ impl Photos {
                     "{}/api/v1/images/{id}{suffix}",
                     s.host.trim_end_matches('/')
                 ))
-                .header("authorization", format!("Bearer {}", s.token))
+                .header("authorization", format!("Bearer {}", s.access_token()))
                 .call()
                 .map_err(|_| invalid())?;
             if !r.status().is_success() {

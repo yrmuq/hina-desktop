@@ -15,9 +15,9 @@ fn parse_fixed_offset(zone: &str) -> Option<FixedOffset> {
     };
     let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
         (h, m)
-    } else if rest.len() == 4 {
+    } else if rest.is_ascii() && rest.len() == 4 {
         rest.split_at(2)
-    } else if rest.len() == 2 {
+    } else if rest.is_ascii() && rest.len() == 2 {
         (rest, "0")
     } else {
         return None;
@@ -40,13 +40,16 @@ fn tzif_offset_for_local(zone: &str, due_local: NaiveDateTime) -> Option<i32> {
     {
         return None;
     }
-    let data = std::fs::read(format!("/usr/share/zoneinfo/{zone}")).ok()?;
+    use std::io::Read;
+    let file = std::fs::File::open(format!("/usr/share/zoneinfo/{zone}")).ok()?;
+    let mut data = Vec::new();
+    file.take(1_048_576).read_to_end(&mut data).ok()?;
     if data.len() < 44 || &data[0..4] != b"TZif" {
         return None;
     }
     let ver = data[4];
     let rd_u32 = |pos: usize| -> Option<usize> {
-        let b: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+        let b: [u8; 4] = data.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
         Some(u32::from_be_bytes(b) as usize)
     };
     let v1_isut = rd_u32(20)?;
@@ -56,8 +59,14 @@ fn tzif_offset_for_local(zone: &str, due_local: NaiveDateTime) -> Option<i32> {
     let v1_type = rd_u32(36)?;
     let v1_char = rd_u32(40)?;
     let (hdr, t_size) = if ver >= b'2' {
-        let v1_end = 44 + v1_time * 5 + v1_type * 6 + v1_char + v1_leap * 8 + v1_isstd + v1_isut;
-        if data.len() < v1_end + 44 || &data[v1_end..v1_end + 4] != b"TZif" {
+        let v1_end = 44usize
+            .checked_add(v1_time.checked_mul(5)?)?
+            .checked_add(v1_type.checked_mul(6)?)?
+            .checked_add(v1_char)?
+            .checked_add(v1_leap.checked_mul(8)?)?
+            .checked_add(v1_isstd)?
+            .checked_add(v1_isut)?;
+        if data.len() < v1_end.checked_add(44)? || &data[v1_end..v1_end + 4] != b"TZif" {
             (0usize, 4usize)
         } else {
             (v1_end, 8usize)
@@ -65,27 +74,30 @@ fn tzif_offset_for_local(zone: &str, due_local: NaiveDateTime) -> Option<i32> {
     } else {
         (0usize, 4usize)
     };
-    let time_cnt = rd_u32(hdr + 32)?;
-    let type_cnt = rd_u32(hdr + 36)?;
-    let body = hdr + 44;
-    let trans_times_end = body + time_cnt * t_size;
-    let trans_types_end = trans_times_end + time_cnt;
-    let ttinfo_end = trans_types_end + type_cnt * 6;
+    let time_cnt = rd_u32(hdr.checked_add(32)?)?;
+    let type_cnt = rd_u32(hdr.checked_add(36)?)?;
+    let body = hdr.checked_add(44)?;
+    let trans_times_end = body.checked_add(time_cnt.checked_mul(t_size)?)?;
+    let trans_types_end = trans_times_end.checked_add(time_cnt)?;
+    let ttinfo_end = trans_types_end.checked_add(type_cnt.checked_mul(6)?)?;
     if data.len() < ttinfo_end || type_cnt == 0 {
         return None;
     }
     let read_tt_off = |idx: usize| -> Option<i32> {
-        let pos = trans_types_end + idx * 6;
-        let b: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+        if idx >= type_cnt {
+            return None;
+        }
+        let pos = trans_types_end.checked_add(idx.checked_mul(6)?)?;
+        let b: [u8; 4] = data.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
         Some(i32::from_be_bytes(b))
     };
     let read_trans = |idx: usize| -> Option<i64> {
-        let pos = body + idx * t_size;
+        let pos = body.checked_add(idx.checked_mul(t_size)?)?;
         if t_size == 8 {
-            let b: [u8; 8] = data.get(pos..pos + 8)?.try_into().ok()?;
+            let b: [u8; 8] = data.get(pos..pos.checked_add(8)?)?.try_into().ok()?;
             Some(i64::from_be_bytes(b))
         } else {
-            let b: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+            let b: [u8; 4] = data.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
             Some(i32::from_be_bytes(b) as i64)
         }
     };
@@ -94,9 +106,11 @@ fn tzif_offset_for_local(zone: &str, due_local: NaiveDateTime) -> Option<i32> {
     for i in 0..time_cnt {
         let tr_utc = read_trans(i)?;
         let ti = *data.get(trans_types_end + i)? as usize;
-        let off = read_tt_off(ti)? as i64;
-        if tr_utc + off <= local_naive_utc {
-            chosen_type = ti;
+        let prev_off = read_tt_off(chosen_type)? as i64;
+        if tr_utc + prev_off <= local_naive_utc {
+            if ti < type_cnt {
+                chosen_type = ti;
+            }
         } else {
             break;
         }

@@ -527,7 +527,9 @@ impl Store {
     pub fn open() -> Self {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::var("XDG_DATA_HOME")
-            .unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap()));
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{}/.local/share", std::env::var("HOME").unwrap()));
         let path = std::path::Path::new(&root).join("hina");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -538,7 +540,9 @@ impl Store {
         )
         .unwrap();
         let config = std::env::var("XDG_CONFIG_HOME")
-            .unwrap_or_else(|_| format!("{}/.config", std::env::var("HOME").unwrap()));
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{}/.config", std::env::var("HOME").unwrap()));
         let vault = Vault::open(&std::path::Path::new(&config).join("hina"), &db);
         Self(
             db,
@@ -628,10 +632,25 @@ impl Store {
 
 /// Permanently remove all trashed tasks (and trashed projects) from a profile snapshot.
 pub fn purge_trash_local(s: &mut V) -> usize {
+    let me = s["id"]
+        .as_str()
+        .and_then(|id| id.split_once('|').map(|x| x.1))
+        .unwrap_or("")
+        .to_owned();
+    let owned_or_local =
+        |p: &V| me.is_empty() || txt(p, "owner").is_empty() || txt(p, "owner") == me;
+    let allowed_projs: std::collections::HashSet<String> = rows(s, "projects")
+        .iter()
+        .filter(|p| owned_or_local(p))
+        .map(|p| txt(p, "id").to_owned())
+        .collect();
     let mut removed = 0usize;
     let to_drop: std::collections::HashSet<String> = rows(s, "tasks")
         .iter()
-        .filter(|t| t["deleted"] == true || has_deleted_ancestor(s, t))
+        .filter(|t| {
+            (t["deleted"] == true || has_deleted_ancestor(s, t))
+                && (me.is_empty() || allowed_projs.contains(txt(t, "project")))
+        })
         .map(|t| txt(t, "id").to_owned())
         .collect();
     if let Some(arr) = s["tasks"].as_array_mut() {
@@ -639,16 +658,44 @@ pub fn purge_trash_local(s: &mut V) -> usize {
         arr.retain(|t| !to_drop.contains(txt(t, "id")));
         removed += before.saturating_sub(arr.len());
     }
+    if let Some(arr) = s["pending"].as_array_mut() {
+        arr.retain(|c| !to_drop.contains(txt(&c["body"], "id")));
+    }
+    let remaining_task_projs: std::collections::HashSet<String> = rows(s, "tasks")
+        .iter()
+        .map(|t| txt(t, "project").to_owned())
+        .collect();
+    let parent_projs: std::collections::HashSet<String> = rows(s, "projects")
+        .iter()
+        .filter_map(|p| {
+            let par = txt(p, "parent");
+            if par.is_empty() {
+                None
+            } else {
+                Some(par.to_owned())
+            }
+        })
+        .collect();
     if let Some(arr) = s["projects"].as_array_mut() {
         let before = arr.len();
-        arr.retain(|p| p["deleted"] != true);
+        arr.retain(|p| {
+            if p["deleted"] != true || !owned_or_local(p) {
+                return true;
+            }
+            let pid = txt(p, "id");
+            remaining_task_projs.contains(pid) || parent_projs.contains(pid)
+        });
         removed += before.saturating_sub(arr.len());
     }
     removed
 }
 
 /// Copy non-deleted local tasks and custom local projects into an online profile using fresh IDs.
-pub fn migrate_local_to_account(local: &V, account: &mut V) -> (usize, usize) {
+pub fn migrate_local_to_account(
+    local: &V,
+    account: &mut V,
+    photos: Option<&crate::photos::Photos>,
+) -> (usize, usize) {
     let mut proj_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let local_inbox = bound(local, "inbox");
     let local_date = bound(local, "date");
@@ -658,7 +705,7 @@ pub fn migrate_local_to_account(local: &V, account: &mut V) -> (usize, usize) {
     proj_map.insert(local_date, acct_date);
 
     let mut added_projects = 0usize;
-    let custom_projs: Vec<V> = rows(local, "projects")
+    let mut custom_projs: Vec<V> = rows(local, "projects")
         .iter()
         .filter(|p| !is_hidden_project(local, p) && p["deleted"] != true)
         .cloned()
@@ -666,6 +713,24 @@ pub fn migrate_local_to_account(local: &V, account: &mut V) -> (usize, usize) {
     for p in &custom_projs {
         proj_map.insert(txt(p, "id").to_owned(), uid());
     }
+    // Sort parents before children so server project creation succeeds on first sync.
+    let all_local_projs = rows(local, "projects").to_vec();
+    custom_projs.sort_by_key(|p| {
+        let mut depth = 0usize;
+        let mut cur = txt(p, "parent");
+        for _ in 0..64 {
+            if cur.is_empty() {
+                break;
+            }
+            depth += 1;
+            cur = all_local_projs
+                .iter()
+                .find(|x| txt(x, "id") == cur)
+                .map(|x| txt(x, "parent"))
+                .unwrap_or("");
+        }
+        depth
+    });
     for mut p in custom_projs {
         let old_id = txt(&p, "id").to_owned();
         let new_id = proj_map.get(&old_id).cloned().unwrap_or_else(uid);
@@ -677,6 +742,9 @@ pub fn migrate_local_to_account(local: &V, account: &mut V) -> (usize, usize) {
             } else {
                 p.as_object_mut().unwrap().remove("parent");
             }
+        }
+        if txt(&p, "sortOrder").is_empty() {
+            p["sortOrder"] = json!("n");
         }
         apply(account, p, true);
         added_projects += 1;
@@ -733,10 +801,33 @@ pub fn migrate_local_to_account(local: &V, account: &mut V) -> (usize, usize) {
             o.remove("successor");
             o.remove("comments");
         }
+        let acct_id = txt(account, "id").to_owned();
+        if let Some(images) = t.get_mut("images").and_then(V::as_array_mut) {
+            let mut migrated = Vec::new();
+            for img in images.drain(..) {
+                if let Some(sid) = img["staged"].as_str() {
+                    if let Some(ph) = photos {
+                        if let Ok(new_sid) = ph.rekey_staged("local", &acct_id, sid) {
+                            migrated.push(json!({"staged": new_sid}));
+                        }
+                    }
+                } else {
+                    migrated.push(img);
+                }
+            }
+            *images = migrated;
+        }
         apply(account, t, false);
         added_tasks += 1;
     }
     (added_projects, added_tasks)
+}
+
+#[derive(Default)]
+struct SessionTokens {
+    token: String,
+    refresh: String,
+    renew_at: i64,
 }
 
 #[derive(Clone)]
@@ -745,18 +836,36 @@ pub struct Session {
     pub server_id: String,
     pub family: String,
     pub proof_key: String,
-    pub token: String,
-    pub refresh: String,
-    pub renew_at: i64,
+    tokens: std::sync::Arc<std::sync::Mutex<SessionTokens>>,
 }
 
 impl Session {
+    pub fn new(host: String) -> Self {
+        Self {
+            host,
+            server_id: String::new(),
+            family: String::new(),
+            proof_key: String::new(),
+            tokens: std::sync::Arc::new(std::sync::Mutex::new(SessionTokens::default())),
+        }
+    }
+
+    pub fn access_token(&self) -> String {
+        self.tokens
+            .lock()
+            .map(|t| t.token.clone())
+            .unwrap_or_default()
+    }
+
     pub fn credentials(&mut self, data: &V) -> Result<(), String> {
         if txt(data, "token").len() != 64 || txt(data, "refresh").len() != 64 {
             return Err("HINA-DESK04 Invalid session".into());
         }
-        self.token = txt(data, "token").to_owned();
-        self.refresh = txt(data, "refresh").to_owned();
+        if let Ok(mut guard) = self.tokens.lock() {
+            guard.token = txt(data, "token").to_owned();
+            guard.refresh = txt(data, "refresh").to_owned();
+            guard.renew_at = chrono::Utc::now().timestamp() + 720;
+        }
         if !txt(data, "serverId").is_empty() {
             self.server_id = txt(data, "serverId").to_owned();
         }
@@ -766,20 +875,34 @@ impl Session {
         if !txt(data, "serverProofKey").is_empty() {
             self.proof_key = txt(data, "serverProofKey").to_owned();
         }
-        self.renew_at = chrono::Utc::now().timestamp() + 720;
         Ok(())
     }
 
     pub fn renew(&mut self, id: &str) -> Result<(), String> {
-        if (1..=720).contains(&(self.renew_at - chrono::Utc::now().timestamp())) {
+        let mut guard = self
+            .tokens
+            .lock()
+            .map_err(|_| "HINA-DESK04 Session lock poisoned".to_owned())?;
+        if (1..=720).contains(&(guard.renew_at - chrono::Utc::now().timestamp())) {
             return Ok(());
         }
-        let data = self.call("refresh", &json!({"refresh": self.refresh}))?;
+        let refresh = guard.refresh.clone();
+        let data =
+            self.call_with_token("POST", "refresh", Some(&json!({"refresh": refresh})), "")?;
         if id.split_once('|').map(|x| x.1) != data["id"].as_str() {
             return Err("HINA-DESK04 Wrong account".into());
         }
-        self.credentials(&data)?;
-        let _ = self.remember(id);
+        if txt(&data, "token").len() != 64 || txt(&data, "refresh").len() != 64 {
+            return Err("HINA-DESK04 Invalid session".into());
+        }
+        guard.token = txt(&data, "token").to_owned();
+        guard.refresh = txt(&data, "refresh").to_owned();
+        guard.renew_at = chrono::Utc::now().timestamp() + 720;
+        let snapshot_token = guard.token.clone();
+        let snapshot_refresh = guard.refresh.clone();
+        let snapshot_renew = guard.renew_at;
+        drop(guard);
+        let _ = self.remember_tokens(id, &snapshot_token, &snapshot_refresh, snapshot_renew);
         Ok(())
     }
 
@@ -796,35 +919,41 @@ impl Session {
         Ok((agent, url))
     }
 
-    pub fn call_method(&self, method: &str, path: &str, data: Option<&V>) -> Result<V, String> {
+    fn call_with_token(
+        &self,
+        method: &str,
+        path: &str,
+        data: Option<&V>,
+        bearer: &str,
+    ) -> Result<V, String> {
         let (agent, url) = self.build_agent()?;
         let full = format!("{url}/api/v1/{path}");
         let reply = match method {
             "GET" => {
                 let mut r = agent.get(&full);
-                if !self.token.is_empty() {
-                    r = r.header("authorization", format!("Bearer {}", self.token));
+                if !bearer.is_empty() {
+                    r = r.header("authorization", format!("Bearer {bearer}"));
                 }
                 r.call()
             }
             "DELETE" => {
                 let mut r = agent.delete(&full);
-                if !self.token.is_empty() {
-                    r = r.header("authorization", format!("Bearer {}", self.token));
+                if !bearer.is_empty() {
+                    r = r.header("authorization", format!("Bearer {bearer}"));
                 }
                 r.call()
             }
             "PATCH" => {
                 let mut r = agent.patch(&full);
-                if !self.token.is_empty() {
-                    r = r.header("authorization", format!("Bearer {}", self.token));
+                if !bearer.is_empty() {
+                    r = r.header("authorization", format!("Bearer {bearer}"));
                 }
                 r.send_json(data.unwrap_or(&json!({})))
             }
             _ => {
                 let mut r = agent.post(&full);
-                if path != "refresh" && path != "identity/verify" && !self.token.is_empty() {
-                    r = r.header("authorization", format!("Bearer {}", self.token));
+                if path != "refresh" && path != "identity/verify" && !bearer.is_empty() {
+                    r = r.header("authorization", format!("Bearer {bearer}"));
                 }
                 r.send_json(data.unwrap_or(&json!({})))
             }
@@ -842,6 +971,11 @@ impl Session {
             .map_err(|_| "HINA-DESK04 Invalid response".into())
     }
 
+    pub fn call_method(&self, method: &str, path: &str, data: Option<&V>) -> Result<V, String> {
+        let bearer = self.access_token();
+        self.call_with_token(method, path, data, &bearer)
+    }
+
     pub fn call(&self, path: &str, data: &V) -> Result<V, String> {
         self.call_method("POST", path, Some(data))
     }
@@ -857,9 +991,7 @@ impl Session {
             server_id: self.server_id.clone(),
             family: self.family.clone(),
             proof_key: self.proof_key.clone(),
-            token: String::new(),
-            refresh: String::new(),
-            renew_at: 0,
+            tokens: std::sync::Arc::new(std::sync::Mutex::new(SessionTokens::default())),
         };
         let nonce = random_hex(16);
         let resp = probe.call(
@@ -891,14 +1023,17 @@ impl Session {
         ) {
             Err(e) if matches!(e.as_str(), "HTTP 409" | "HTTP 403" | "HTTP 400") => {
                 let mut blocked = Vec::new();
-                let mut groups = std::collections::BTreeMap::<String, Vec<&V>>::new();
+                let mut order: Vec<String> = Vec::new();
+                let mut groups = std::collections::HashMap::<String, Vec<&V>>::new();
                 for edit in changes {
-                    groups
-                        .entry(txt(&edit["body"], "id").into())
-                        .or_default()
-                        .push(edit);
+                    let eid = txt(&edit["body"], "id").to_owned();
+                    if !groups.contains_key(&eid) {
+                        order.push(eid.clone());
+                    }
+                    groups.entry(eid).or_default().push(edit);
                 }
-                for (id, group) in groups {
+                for id in order {
+                    let group = &groups[&id];
                     match self.call("sync", &json!({"changes": group})) {
                         Err(msg)
                             if matches!(msg.as_str(), "HTTP 409" | "HTTP 403" | "HTTP 400") =>
@@ -925,6 +1060,21 @@ impl Session {
     }
 
     pub fn remember(&self, id: &str) -> std::io::Result<()> {
+        let (tok, ref_tok, renew) = self
+            .tokens
+            .lock()
+            .map(|t| (t.token.clone(), t.refresh.clone(), t.renew_at))
+            .unwrap_or_default();
+        self.remember_tokens(id, &tok, &ref_tok, renew)
+    }
+
+    fn remember_tokens(
+        &self,
+        id: &str,
+        token: &str,
+        refresh: &str,
+        renew_at: i64,
+    ) -> std::io::Result<()> {
         use std::{
             io::Write,
             process::{Command, Stdio},
@@ -947,9 +1097,9 @@ impl Session {
                 "serverId": self.server_id,
                 "family": self.family,
                 "proofKey": self.proof_key,
-                "token": self.token,
-                "refresh": self.refresh,
-                "renew": self.renew_at
+                "token": token,
+                "refresh": refresh,
+                "renew": renew_at
             })
             .to_string()
             .as_bytes(),
@@ -980,9 +1130,11 @@ impl Session {
                 server_id: txt(&data, "serverId").into(),
                 family: txt(&data, "family").into(),
                 proof_key: txt(&data, "proofKey").into(),
-                token: txt(&data, "token").into(),
-                refresh: txt(&data, "refresh").into(),
-                renew_at: data["renew"].as_i64()?,
+                tokens: std::sync::Arc::new(std::sync::Mutex::new(SessionTokens {
+                    token: txt(&data, "token").into(),
+                    refresh: txt(&data, "refresh").into(),
+                    renew_at: data["renew"].as_i64()?,
+                })),
             })
         } else {
             None
@@ -992,14 +1144,16 @@ impl Session {
 
 pub fn batch(s: &V) -> Vec<&V> {
     let mut bytes = 0;
-    rows(s, "pending")
-        .iter()
-        .take(100)
-        .take_while(|c| {
-            bytes += c.to_string().len() + 1;
-            bytes < 950_000
-        })
-        .collect()
+    let mut out = Vec::new();
+    for c in rows(s, "pending").iter().take(100) {
+        let len = c.to_string().len() + 1;
+        if !out.is_empty() && bytes + len >= 950_000 {
+            break;
+        }
+        bytes += len;
+        out.push(c);
+    }
+    out
 }
 
 pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
@@ -1037,8 +1191,9 @@ pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
         s["serverId"] = reply["serverId"].clone();
     }
     let pending = s["pending"].as_array_mut().unwrap();
-    pending.drain(..n.min(pending.len()));
-    pending.retain(|c| !blocked.contains(&c["body"]["id"]));
+    let drained_count = n.min(pending.len());
+    pending.drain(..drained_count);
+    // Keep newer edits added while sync was in flight; blocked IDs apply only to the failed batch.
 
     for c in pending {
         tasks.retain(|t| t["id"] != c["body"]["id"]);
@@ -1055,7 +1210,13 @@ pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
 }
 
 pub fn keep_copy(s: &mut V) {
-    let mut copy = s["drafts"].as_array_mut().unwrap().remove(0);
+    let Some(drafts) = s["drafts"].as_array_mut() else {
+        return;
+    };
+    if drafts.is_empty() {
+        return;
+    }
+    let mut copy = drafts.remove(0);
     for field in [
         "by",
         "byName",
@@ -1231,7 +1392,7 @@ mod tests {
         ]);
         let mut acct = empty();
         acct["id"] = json!("srv|u1");
-        let (ap, at) = migrate_local_to_account(&local, &mut acct);
+        let (ap, at) = migrate_local_to_account(&local, &mut acct, None);
         assert_eq!(ap, 1);
         assert_eq!(at, 2);
         let parent = rows(&acct, "tasks")

@@ -51,12 +51,18 @@ pub fn open_resource(raw: &str, mappings: &[PathMapping]) -> Result<(), String> 
         }
     }
     // Pass target as a single argument, never through a shell.
-    Command::new("xdg-open")
-        .arg("--")
-        .arg(&resolved)
-        .spawn()
-        .or_else(|_| Command::new("xdg-open").arg(&resolved).spawn())
-        .map_err(|_| "HINA-DESK07 Cannot open resource".to_owned())?;
+    if resolved.starts_with('-') {
+        Command::new("xdg-open")
+            .arg("--")
+            .arg(&resolved)
+            .spawn()
+            .map_err(|_| "HINA-DESK07 Cannot open resource".to_owned())?;
+    } else {
+        Command::new("xdg-open")
+            .arg(&resolved)
+            .spawn()
+            .map_err(|_| "HINA-DESK07 Cannot open resource".to_owned())?;
+    }
     Ok(())
 }
 

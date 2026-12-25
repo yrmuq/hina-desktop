@@ -148,7 +148,7 @@ fn parse_monthly_weekdays_input(raw: &str) -> Result<Vec<V>, String> {
     let mut out = Vec::new();
     for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let up = tok.to_ascii_uppercase();
-        if up.len() < 3 {
+        if !up.is_ascii() || up.len() < 3 {
             return Err("HINA-DESK04 Use format like 1FR,3FR,-1MO".into());
         }
         let (n_str, wd) = up.split_at(up.len() - 2);
@@ -478,12 +478,31 @@ impl Hina {
         self.catalog.is_ru(self.lang())
     }
 
-    fn label(&self, k: &str) -> String {
-        let (icon, text) = self.nav_parts(k);
-        match icon {
-            Some(em) if !em.is_empty() => format!("{em} {text}"),
-            _ => text,
-        }
+    fn reset_account_ui_state(&mut self) {
+        self.last_cursor = -1;
+        self.server_info.clear();
+        self.user_color.clear();
+        self.sessions_list.clear();
+        self.grants_list.clear();
+        self.webhooks_list.clear();
+        self.recovery_remaining = 0;
+        self.member_target_actor = None;
+        self.member_prefs_draft = json!({});
+        self.invite_color.clear();
+        self.info_banner.clear();
+        self.last_undo = None;
+        self.draft = V::Null;
+        self.preview = None;
+        self.selected_task_id = None;
+        self.token_project_ids.clear();
+        self.wh_project_ids.clear();
+        self.search.clear();
+        self.search_open = false;
+        self.reparent_query.clear();
+        self.collapsed_projects.clear();
+        self.collapsed_tasks.clear();
+        self.archived_open = false;
+        self.local_migration_dismissed = false;
     }
 
     fn nav_parts(&self, k: &str) -> (Option<String>, String) {
@@ -629,6 +648,9 @@ impl Hina {
                         }
                     }
                     Err(e) if e == "HTTP 401" => h.message = h.t(106).to_owned(),
+                    Err(e) if e == "HTTP 403" => {
+                        h.message = "HINA-AUTH03 Forbidden / read-only".into()
+                    }
                     Err(e) => h.message = e,
                 }
                 cx.notify();
@@ -642,6 +664,7 @@ impl Hina {
             return;
         };
         let profile = txt(&self.state, "id").to_owned();
+        let profile_check = profile.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -655,6 +678,9 @@ impl Hina {
                 })
                 .await;
             let _ = this.update(cx, |h, cx| {
+                if h.state["id"] != profile_check {
+                    return;
+                }
                 if let Some(s) = res.0 {
                     h.sessions_list = rows(&s, "sessions").to_vec();
                     h.recovery_remaining = s["recoveryCodesRemaining"].as_i64().unwrap_or(0);
@@ -822,15 +848,7 @@ impl Hina {
             return;
         }
         let host = self.field(0, cx).trim().trim_end_matches('/').to_owned();
-        let session = Session {
-            host: host.clone(),
-            server_id: String::new(),
-            family: String::new(),
-            proof_key: String::new(),
-            token: String::new(),
-            refresh: String::new(),
-            renew_at: 0,
-        };
+        let session = Session::new(host.clone());
         let mut data = json!({
             "device": "Linux",
             "login": self.field(1, cx),
@@ -877,6 +895,7 @@ impl Hina {
                             return;
                         }
                         h.store.select(&profile);
+                        h.reset_account_ui_state();
                         let copy = session.clone();
                         cx.background_executor()
                             .spawn(async move {
@@ -986,11 +1005,16 @@ impl Hina {
         let moved = visible.remove(from);
         visible.insert(to, moved);
         let mut s = self.state.clone();
+        let mut changed_any = false;
         for (idx, mut t) in visible.into_iter().enumerate() {
-            t["sortOrder"] = json!(format!("{idx:06}"));
-            apply(&mut s, t, false);
+            let next_ord = format!("{idx:06}");
+            if txt(&t, "sortOrder") != next_ord {
+                t["sortOrder"] = json!(next_ord);
+                apply(&mut s, t, false);
+                changed_any = true;
+            }
         }
-        if self.save(s) {
+        if changed_any && self.save(s) {
             self.sync(cx);
         }
         cx.notify();
@@ -1008,13 +1032,23 @@ impl Hina {
         let tags_raw = self.field(4, cx).trim().to_owned();
         let url_str = self.field(5, cx).trim().to_owned();
         let file_url = self.field(6, cx).trim().to_owned();
-        let d_val = self.field(7, cx).trim().parse::<u32>().ok();
-        let h_val = self.field(8, cx).trim().parse::<u32>().ok();
-        let m_val = self.field(9, cx).trim().parse::<u32>().ok();
+        let d_val = self.field(7, cx).trim().parse::<u64>().ok();
+        let h_val = self.field(8, cx).trim().parse::<u64>().ok();
+        let m_val = self.field(9, cx).trim().parse::<u64>().ok();
         let offset_str = if d_val.is_none() && h_val.is_none() && m_val.is_none() {
             String::new()
         } else {
-            (d_val.unwrap_or(0) * 1440 + h_val.unwrap_or(0) * 60 + m_val.unwrap_or(0)).to_string()
+            let mins = d_val
+                .unwrap_or(0)
+                .saturating_mul(1440)
+                .saturating_add(h_val.unwrap_or(0).saturating_mul(60))
+                .saturating_add(m_val.unwrap_or(0));
+            if mins > 5_256_000 {
+                self.message = "HINA-DESK04 Reminder exceeds 10 years".into();
+                cx.notify();
+                return;
+            }
+            mins.to_string()
         };
 
         let link = self.field(11, cx).trim().to_owned();
@@ -1216,7 +1250,18 @@ impl Hina {
             self.apply_and_sync(b, false, true, cx);
         }
         if self.quick_add_mode {
-            cx.quit();
+            let wait_online = self.session.is_some();
+            if wait_online {
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1200))
+                        .await;
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
+            } else {
+                cx.quit();
+            }
         }
     }
 
@@ -1319,7 +1364,7 @@ impl Hina {
             "migrate_local" if !self.busy && self.session.is_some() => {
                 let local = self.store.load("local");
                 let mut s = self.state.clone();
-                let (ap, at) = migrate_local_to_account(&local, &mut s);
+                let (ap, at) = migrate_local_to_account(&local, &mut s, Some(&self.store.1));
                 if at > 0 || ap > 0 {
                     if self.save(s) {
                         self.local_migration_dismissed = true;
@@ -1417,11 +1462,19 @@ impl Hina {
                 let tid = id.to_owned();
                 let mut s = self.state.clone();
                 let descs = descendant_ids(&s, &tid);
-                if let Some(arr) = s["tasks"].as_array_mut() {
-                    arr.retain(|t| {
+                let trashed_drop: std::collections::HashSet<String> = rows(&s, "tasks")
+                    .iter()
+                    .filter(|t| {
                         let x = txt(t, "id");
-                        x != tid && !descs.iter().any(|d| d == x)
-                    });
+                        (x == tid || descs.iter().any(|d| d == x)) && t["deleted"] == true
+                    })
+                    .map(|t| txt(t, "id").to_owned())
+                    .collect();
+                if let Some(arr) = s["tasks"].as_array_mut() {
+                    arr.retain(|t| !trashed_drop.contains(txt(t, "id")));
+                }
+                if let Some(arr) = s["pending"].as_array_mut() {
+                    arr.retain(|c| !trashed_drop.contains(txt(&c["body"], "id")));
                 }
                 self.save(s);
                 if let Some(mut session) = self.session.clone() {
@@ -1505,6 +1558,9 @@ impl Hina {
             }
             "user_color" => {
                 self.user_color = id.to_owned();
+                let mut s = self.state.clone();
+                s["preferences"]["userColor"] = json!(id);
+                self.save(s);
                 if let Some(mut session) = self.session.clone() {
                     let color = id.to_owned();
                     let profile = txt(&self.state, "id").to_owned();
@@ -1709,7 +1765,10 @@ impl Hina {
                         .path_mappings
                         .push(PathMapping { remote, local });
                     self.store.save_local_settings(&self.local_cfg);
-                    self.open_settings(win, cx);
+                    if self.inputs.len() > 8 {
+                        self.inputs[7].update(cx, |i, cx| i.set_value("", win, cx));
+                        self.inputs[8].update(cx, |i, cx| i.set_value("", win, cx));
+                    }
                 }
             }
             "del_mapping" => {
@@ -1987,14 +2046,7 @@ impl Hina {
                         })
                         .detach();
                 }
-                self.last_cursor = -1;
-                self.server_info.clear();
-                self.user_color.clear();
-                self.sessions_list.clear();
-                self.grants_list.clear();
-                self.webhooks_list.clear();
-                self.recovery_remaining = 0;
-                self.member_target_actor = None;
+                self.reset_account_ui_state();
                 self.store.select("local");
                 self.state = self.store.load("local");
                 self.view = "today".into();
@@ -2002,14 +2054,7 @@ impl Hina {
             }
             "local" if !self.busy => {
                 self.session = None;
-                self.last_cursor = -1;
-                self.server_info.clear();
-                self.user_color.clear();
-                self.sessions_list.clear();
-                self.grants_list.clear();
-                self.webhooks_list.clear();
-                self.recovery_remaining = 0;
-                self.member_target_actor = None;
+                self.reset_account_ui_state();
                 self.store.select("local");
                 self.state = self.store.load("local");
                 self.view = "today".into();
@@ -2028,6 +2073,10 @@ impl Hina {
                 }
             }
             "paste_photo" if !self.busy => {
+                if rows(&self.draft, "images").len() >= 100 {
+                    self.message = "HINA-DESK05 Image limit reached (100)".into();
+                    return;
+                }
                 let photos = self.store.1.clone();
                 let profile = txt(&self.state, "id").to_owned();
                 let task = self.draft["id"].clone();
@@ -2473,22 +2522,58 @@ impl Hina {
             "delete_project" => {
                 let pid = self.view.clone();
                 let mut s = self.state.clone();
+                let mut drop_projs: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                drop_projs.insert(pid.clone());
+                loop {
+                    let before = drop_projs.len();
+                    for p in rows(&s, "projects") {
+                        if drop_projs.contains(txt(p, "parent")) {
+                            drop_projs.insert(txt(p, "id").to_owned());
+                        }
+                    }
+                    if drop_projs.len() == before {
+                        break;
+                    }
+                }
                 if let Some(arr) = s["projects"].as_array_mut() {
                     for p in arr.iter_mut() {
-                        if p["id"] == pid || p["parent"] == pid {
+                        if drop_projs.contains(txt(p, "id")) {
                             p["deleted"] = json!(true);
+                        }
+                    }
+                }
+                if let Some(arr) = s["tasks"].as_array_mut() {
+                    for t in arr.iter_mut() {
+                        if drop_projs.contains(txt(t, "project")) {
+                            t["deleted"] = json!(true);
                         }
                     }
                 }
                 self.save(s);
                 if let Some(mut session) = self.session.clone() {
                     let profile = txt(&self.state, "id").to_owned();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = session.renew(&profile);
-                            let _ = session.call_method("DELETE", &format!("projects/{pid}"), None);
-                        })
-                        .detach();
+                    let profile_check = profile.clone();
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let _ = session.renew(&profile);
+                                session.call_method("DELETE", &format!("projects/{pid}"), None)
+                            })
+                            .await;
+                        let _ = this.update(cx, |h, cx| {
+                            if h.state["id"] != profile_check {
+                                return;
+                            }
+                            if let Err(e) = res {
+                                h.message = e;
+                            }
+                            h.sync(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }
                 self.view = "today".into();
                 self.back();
@@ -2768,6 +2853,8 @@ impl Hina {
                     let mut updated = child_orig;
                     if op == "dropchild" {
                         updated["deleted"] = json!(true);
+                    } else if updated["daily"] == true && updated["done"] == true {
+                        return;
                     } else {
                         updated["done"] = json!(updated["done"] != true);
                     }
@@ -4184,18 +4271,18 @@ impl Hina {
                             )),
                     );
             }
-            if self.inputs.len() > 12 {
-                view = view.child(
-                    row()
-                        .child(div().w(px(130.)).child(Input::new(&self.inputs[12])))
-                        .child(self.btn(
-                            "revoke_all_grants",
-                            self.t(174).to_owned(),
-                            false,
-                            pal,
-                            cx,
-                        )),
-                );
+            if !self.token_never_expires && self.inputs.len() > 12 {
+                view =
+                    view.child(row().child(div().w(px(140.)).child(Input::new(&self.inputs[12]))));
+            }
+            if !self.grants_list.is_empty() {
+                view = view.child(self.btn(
+                    "revoke_all_grants",
+                    self.t(174).to_owned(),
+                    false,
+                    pal,
+                    cx,
+                ));
             }
             for g in &self.grants_list {
                 let gid = txt(g, "id");
@@ -4656,9 +4743,13 @@ impl Render for Hina {
                         matches_view(&self.state, t, &self.view, &now, &next)
                     } else {
                         t["deleted"] != true
-                            && ["title", "description", "tags"]
+                            && !has_deleted_ancestor(&self.state, t)
+                            && (["title", "description"]
                                 .iter()
                                 .any(|k| txt(t, k).to_lowercase().contains(&self.search))
+                                || task_tags(t)
+                                    .iter()
+                                    .any(|tg| tg.to_lowercase().contains(&self.search)))
                     }
                 })
                 .collect();
@@ -4675,6 +4766,14 @@ impl Render for Hina {
                         .cmp(txt(b, "sortOrder"))
                         .then_with(|| txt(a, "day").cmp(txt(b, "day")))
                 }),
+            }
+            if self.view == "today" && self.search.is_empty() {
+                tasks.sort_by_key(|t| {
+                    let late = !txt(t, "day").is_empty()
+                        && txt(t, "day") < now.as_str()
+                        && t["done"] != true;
+                    !late
+                });
             }
 
             let mut list = column()
@@ -4839,7 +4938,9 @@ impl Render for Hina {
                     meta_items.push(div().child(format!("↻{c_cnt}")));
                 }
                 let proj_id = txt(t, "project");
-                if !matches!(proj_id, "inbox" | "date") && proj_id != self.view {
+                let b_inbox = bound(&self.state, "inbox");
+                let b_date = bound(&self.state, "date");
+                if proj_id != b_inbox && proj_id != b_date && proj_id != self.view {
                     let (p_icon, p_name) = self.nav_parts(proj_id);
                     if !p_name.trim().is_empty() {
                         let mut pr = row().gap(px(4.));

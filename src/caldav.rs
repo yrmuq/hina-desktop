@@ -330,17 +330,36 @@ fn parse_collections(xml: &str) -> Vec<DavCollection> {
         else {
             continue;
         };
-        let status_ok = xml_extract_texts(&resp, "status")
-            .iter()
-            .any(|s| s.contains(" 200 ") || s.ends_with(" 200") || s.contains(" 200 OK"));
-        if !status_ok && xml_has_tag(&resp, "status") {
-            continue;
-        }
+        let propstats = xml_split_blocks(&resp, "propstat");
+        let ok_xml = if !propstats.is_empty() {
+            let ok_blocks: Vec<String> = propstats
+                .into_iter()
+                .filter(|ps| {
+                    let sts = xml_extract_texts(ps, "status");
+                    sts.is_empty()
+                        || sts.iter().any(|s| {
+                            s.contains(" 200 ") || s.ends_with(" 200") || s.contains(" 200 OK")
+                        })
+                })
+                .collect();
+            if ok_blocks.is_empty() {
+                continue;
+            }
+            ok_blocks.join("\n")
+        } else {
+            let status_ok = xml_extract_texts(&resp, "status")
+                .iter()
+                .any(|s| s.contains(" 200 ") || s.ends_with(" 200") || s.contains(" 200 OK"));
+            if !status_ok && xml_has_tag(&resp, "status") {
+                continue;
+            }
+            resp.clone()
+        };
         let mut col = DavCollection {
             href,
             ..Default::default()
         };
-        if let Some(rt) = xml_split_blocks(&resp, "resourcetype").into_iter().next() {
+        if let Some(rt) = xml_split_blocks(&ok_xml, "resourcetype").into_iter().next() {
             col.is_calendar = xml_has_tag(&rt, "calendar");
             col.is_scheduling =
                 xml_has_tag(&rt, "schedule-inbox") || xml_has_tag(&rt, "schedule-outbox");
@@ -694,19 +713,34 @@ pub fn fetch_preview(raw_url: &str, username: &str, password: &str) -> Result<V,
         if !fetched {
             let mut export_url = col_url.clone();
             export_url.set_query(Some("export"));
-            let (st, ical, _) = dav_request(&agent, "GET", &export_url, &auth, None, None)?;
-            if (200..300).contains(&st) && ical.contains("BEGIN:VCALENDAR") {
-                combined_ical = ical;
-            } else {
-                warnings.push(format!(
-                    "Could not fetch list '{}' (HTTP {st})",
-                    if col.name.is_empty() {
-                        fallback_name_from_href(&col.href)
-                    } else {
-                        col.name.clone()
-                    }
-                ));
-                continue;
+            match dav_request(&agent, "GET", &export_url, &auth, None, None) {
+                Ok((st, ical, _))
+                    if (200..300).contains(&st) && ical.contains("BEGIN:VCALENDAR") =>
+                {
+                    combined_ical = ical;
+                }
+                Ok((st, _, _)) => {
+                    warnings.push(format!(
+                        "Could not fetch list '{}' (HTTP {st})",
+                        if col.name.is_empty() {
+                            fallback_name_from_href(&col.href)
+                        } else {
+                            col.name.clone()
+                        }
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    warnings.push(format!(
+                        "Could not fetch list '{}': {e}",
+                        if col.name.is_empty() {
+                            fallback_name_from_href(&col.href)
+                        } else {
+                            col.name.clone()
+                        }
+                    ));
+                    continue;
+                }
             }
         }
 
@@ -776,10 +810,21 @@ pub fn count_duplicates(state: &V, preview: &V) -> usize {
 
 /// Import grouped CalDAV lists, reusing matching root project names and skipping duplicate `icsUid`s.
 pub fn include_grouped(state: &mut V, preview: &V) -> (usize, usize) {
-    let mut existing_uids: HashSet<String> = rows(state, "tasks")
+    let mut uid_to_id: HashMap<String, String> = rows(state, "tasks")
         .iter()
-        .map(|t| txt(t, "icsUid").to_owned())
-        .filter(|s| !s.is_empty())
+        .filter_map(|t| {
+            let u = txt(t, "icsUid");
+            if u.is_empty() {
+                None
+            } else {
+                Some((u.to_owned(), txt(t, "id").to_owned()))
+            }
+        })
+        .collect();
+    let mut id_remap: HashMap<String, String> = HashMap::new();
+    let mut id_to_proj: HashMap<String, String> = rows(state, "tasks")
+        .iter()
+        .map(|t| (txt(t, "id").to_owned(), txt(t, "project").to_owned()))
         .collect();
     let mut name_to_project: HashMap<String, String> = HashMap::new();
     for p in rows(state, "projects") {
@@ -835,12 +880,35 @@ pub fn include_grouped(state: &mut V, preview: &V) -> (usize, usize) {
         };
 
         for item in items {
+            let orig_id = txt(item, "id").to_owned();
             let ics_uid = txt(item, "icsUid");
-            if !ics_uid.is_empty() && !existing_uids.insert(ics_uid.to_owned()) {
-                continue;
+            if !ics_uid.is_empty() {
+                if let Some(existing_id) = uid_to_id.get(ics_uid) {
+                    id_remap.insert(orig_id, existing_id.clone());
+                    continue;
+                }
+                uid_to_id.insert(ics_uid.to_owned(), orig_id.clone());
             }
             let mut b = item.clone();
-            b["project"] = json!(target_project);
+            let raw_par = txt(&b, "parent").to_owned();
+            let eff_par = id_remap.get(&raw_par).cloned().unwrap_or(raw_par);
+            let eff_proj = if !eff_par.is_empty() {
+                if let Some(pp) = id_to_proj.get(&eff_par) {
+                    b["parent"] = json!(eff_par);
+                    pp.clone()
+                } else {
+                    if let Some(o) = b.as_object_mut() {
+                        o.remove("parent");
+                    }
+                    target_project.clone()
+                }
+            } else if target_project == bound(state, "inbox") && !txt(item, "day").is_empty() {
+                bound(state, "date")
+            } else {
+                target_project.clone()
+            };
+            b["project"] = json!(eff_proj);
+            id_to_proj.insert(orig_id, eff_proj);
             if online {
                 pending_queue.push(json!({"mutation": uid(), "body": b}));
             }

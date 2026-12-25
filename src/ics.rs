@@ -308,7 +308,7 @@ fn resolve_tz_offset(
 
 fn parse_naive_datetime_value(raw: &str) -> Option<(NaiveDate, Option<(u32, u32, u32)>, bool)> {
     let s = raw.trim();
-    if s.len() < 8 {
+    if !s.is_ascii() || s.len() < 8 {
         return None;
     }
     let date = NaiveDate::parse_from_str(&s[..8], "%Y%m%d").ok()?;
@@ -377,7 +377,7 @@ where
 
 fn parse_ordinal_weekday(token: &str) -> Option<(Option<i8>, &'static str)> {
     let t = token.trim().to_ascii_uppercase();
-    if t.len() < 2 {
+    if !t.is_ascii() || t.len() < 2 {
         return None;
     }
     let (num_part, wd_part) = t.split_at(t.len() - 2);
@@ -519,6 +519,10 @@ where
                         wds.push((n, wd));
                     }
                 } else if !setpos_list.is_empty() {
+                    // Only single-weekday BYSETPOS maps cleanly to nth_weekday/monthlyWeekdays.
+                    if byday.split(',').count() != 1 {
+                        return None;
+                    }
                     for &sp in &setpos_list {
                         if !wds.contains(&(sp, wd)) {
                             wds.push((sp, wd));
@@ -883,6 +887,7 @@ where
 
                 let due_prop = fields.get("DUE");
                 let start_prop = fields.get("DTSTART");
+                let tz_conv_before = stats.tz_converted;
                 let due_parsed = due_prop.and_then(|p| {
                     parse_ical_datetime(
                         &p.value,
@@ -956,6 +961,7 @@ where
                     "time": chosen.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
                     "offset": alarms.first().map(u32::to_string).unwrap_or_default(),
                 });
+                // Omit `zone` when converted to local wall time to avoid double-shifting reminders.
                 if let Some(tz) = due_prop
                     .or(start_prop)
                     .and_then(|p| p.tzid_param.as_deref())
@@ -968,7 +974,9 @@ where
                             })
                     })
                 {
-                    item["zone"] = json!(tz);
+                    if stats.tz_converted == tz_conv_before {
+                        item["zone"] = json!(tz);
+                    }
                 }
                 if status == "COMPLETED" {
                     let comp_raw = get("COMPLETED");
@@ -1074,27 +1082,65 @@ pub fn parse(s: &str) -> Result<V, String> {
 }
 
 pub fn include(state: &mut V, preview: &V) {
-    let existing: HashSet<String> = rows(state, "tasks")
+    let mut uid_to_id: HashMap<String, String> = rows(state, "tasks")
         .iter()
-        .map(|t| txt(t, "icsUid").to_string())
-        .filter(|s| !s.is_empty())
+        .filter_map(|t| {
+            let u = txt(t, "icsUid");
+            if u.is_empty() {
+                None
+            } else {
+                Some((u.to_owned(), txt(t, "id").to_owned()))
+            }
+        })
         .collect();
-    let mut seen_batch = existing;
+    let mut id_remap: HashMap<String, String> = HashMap::new();
+    let mut id_to_proj: HashMap<String, String> = rows(state, "tasks")
+        .iter()
+        .map(|t| (txt(t, "id").to_owned(), txt(t, "project").to_owned()))
+        .collect();
     let mut tasks = Vec::new();
     for item in rows(preview, "tasks") {
+        let orig_id = txt(item, "id").to_owned();
         let ics_uid = txt(item, "icsUid");
-        if !ics_uid.is_empty() && !seen_batch.insert(ics_uid.to_owned()) {
-            continue;
+        if !ics_uid.is_empty() {
+            if let Some(existing_id) = uid_to_id.get(ics_uid) {
+                id_remap.insert(orig_id, existing_id.clone());
+                continue;
+            }
+            uid_to_id.insert(ics_uid.to_owned(), orig_id.clone());
         }
         let mut b = item.clone();
-        b["project"] = json!(bound(
-            state,
-            if txt(item, "day").is_empty() {
-                "inbox"
+        let raw_par = txt(&b, "parent").to_owned();
+        let eff_par = id_remap.get(&raw_par).cloned().unwrap_or(raw_par);
+        let target_proj = if !eff_par.is_empty() {
+            if let Some(pp) = id_to_proj.get(&eff_par) {
+                b["parent"] = json!(eff_par);
+                pp.clone()
             } else {
-                "date"
+                if let Some(o) = b.as_object_mut() {
+                    o.remove("parent");
+                }
+                bound(
+                    state,
+                    if txt(item, "day").is_empty() {
+                        "inbox"
+                    } else {
+                        "date"
+                    },
+                )
             }
-        ));
+        } else {
+            bound(
+                state,
+                if txt(item, "day").is_empty() {
+                    "inbox"
+                } else {
+                    "date"
+                },
+            )
+        };
+        b["project"] = json!(target_proj);
+        id_to_proj.insert(orig_id, target_proj);
         if state["id"] != "local" {
             state["pending"]
                 .as_array_mut()
