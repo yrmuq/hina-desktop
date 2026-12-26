@@ -197,6 +197,7 @@ struct Hina {
     task_list: gpui::ListState,
     local_count: usize,
     sync_again: bool,
+    staging_photos: usize,
     screen: String, // "list" | "settings" | "project" | "edit_project" | "subproject" | "share" | "preview"
     view: String,
     selected_task_id: Option<String>,
@@ -442,6 +443,7 @@ impl Hina {
             local_count: store.local_task_count(),
             original_task: V::Null,
             sync_again: false,
+            staging_photos: 0,
             task_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(160.)),
             store,
             local_cfg,
@@ -1210,6 +1212,16 @@ impl Hina {
     }
 
     fn save_detail(&mut self, cx: &mut Context<Self>) {
+        if self.staging_photos > 0 {
+            self.message = if self.is_ru() {
+                "Фото ещё загружаются. Сохрани задачу после загрузки."
+            } else {
+                "Photos are loading. Save when they finish."
+            }
+            .into();
+            cx.notify();
+            return;
+        }
         if !self.draft.is_object() {
             return;
         }
@@ -1541,15 +1553,19 @@ impl Hina {
                     Ok(reply) => {
                         if reply["removedIds"].is_array() {
                             let mut s = (*h.state).clone();
+                            let pending: HashSet<_> = rows(&h.state, "pending")
+                                .iter()
+                                .map(|c| txt(&c["body"], "id"))
+                                .collect();
                             for (table, key) in
                                 [("tasks", "removedIds"), ("projects", "removedProjects")]
                             {
                                 let ids: HashSet<_> =
                                     rows(&reply, key).iter().filter_map(V::as_str).collect();
-                                s[table]
-                                    .as_array_mut()
-                                    .unwrap()
-                                    .retain(|v| !ids.contains(txt(v, "id")));
+                                s[table].as_array_mut().unwrap().retain(|v| {
+                                    !ids.contains(txt(v, "id"))
+                                        || (table == "tasks" && pending.contains(txt(v, "id")))
+                                });
                             }
                             h.save(s);
                         }
@@ -1977,6 +1993,24 @@ impl Hina {
                 }
             }
             "undo_last" => {
+                if self
+                    .last_undo
+                    .as_ref()
+                    .is_some_and(|(_, _, remote)| *remote)
+                    && (self.busy || !rows(&self.state, "pending").is_empty())
+                {
+                    self.message = if self.is_ru() {
+                        "Дождись отправки повтора и повтори отмену"
+                    } else {
+                        "Wait for sync before undoing the repeat"
+                    }
+                    .into();
+                    if !self.busy {
+                        self.sync(cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 if let Some((_, prev, was_online_recurring)) = self.last_undo.take() {
                     if was_online_recurring {
                         if let Some(mut session) = self.session.clone() {
@@ -2399,7 +2433,7 @@ impl Hina {
                 let photos = self.store.1.clone();
                 let profile = txt(&self.state, "id").to_owned();
                 let task = self.draft["id"].clone();
-                self.busy = true;
+                self.staging_photos += 1;
                 cx.spawn(async move |this, cx| {
                     let res = cx
                         .background_executor()
@@ -2409,7 +2443,7 @@ impl Hina {
                         })
                         .await;
                     let _ = this.update(cx, |h, cx| {
-                        h.busy = false;
+                        h.staging_photos -= 1;
                         if h.draft["id"] == task {
                             match res {
                                 Ok(entry) => {
@@ -2437,7 +2471,7 @@ impl Hina {
                 let profile = txt(&self.state, "id").to_owned();
                 let task = self.draft["id"].clone();
                 let space = 100usize.saturating_sub(rows(&self.draft, "images").len());
-                self.busy = true;
+                self.staging_photos += 1;
                 cx.spawn(async move |this, cx| {
                     let paths = rx
                         .await
@@ -2450,7 +2484,7 @@ impl Hina {
                         .spawn(async move { photos.stage(&profile, paths, space) })
                         .await;
                     let _ = this.update(cx, |h, cx| {
-                        h.busy = false;
+                        h.staging_photos -= 1;
                         if h.draft["id"] == task {
                             match result {
                                 Ok(files) => {
@@ -3400,7 +3434,9 @@ impl Hina {
         for t in rows(&self.state, "tasks") {
             let tid = txt(t, "id");
             if t["deleted"] == true || del_anc.contains(tid) {
-                trash_cnt += 1;
+                if t["deleted"] == true {
+                    trash_cnt += 1;
+                }
                 continue;
             }
             let pid = txt(t, "project");
@@ -5043,11 +5079,15 @@ impl Hina {
 }
 
 impl Render for Hina {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.pal();
         let now = day(0);
         let next = day(1);
-        let sidebar = self.render_sidebar(pal, &now, &next, cx);
+        let has_detail = self.screen == "list" && self.selected_task_id.is_some();
+        let sidebar_space = self.local_cfg.sidebar_width.clamp(190., 420.) + 6.;
+        let space = f32::from(window.viewport_size().width) - sidebar_space;
+        let sidebar =
+            (!has_detail || space >= 760.).then(|| self.render_sidebar(pal, &now, &next, cx));
 
         let cur_project = rows(&self.state, "projects")
             .iter()
@@ -5107,7 +5147,7 @@ impl Render for Hina {
             if let Some(ic) = title_icon {
                 heading = heading.child(emoji_span(ic, 20.));
             }
-            heading = heading.child(screen_title);
+            heading = heading.child(div().flex_1().min_w_0().truncate().child(screen_title));
             bar = bar.child(heading);
             if self.screen == "list" {
                 let is_date_view_bar = self.search.is_empty()
@@ -5518,9 +5558,14 @@ impl Render for Hina {
                             .text_color(rgb(pal.muted))
                             .child(self.t(143).to_owned()),
                     );
+                    let mut deleted_projects = column()
+                        .id("deleted-projects")
+                        .max_h(px(156.))
+                        .overflow_y_scroll()
+                        .gap_1();
                     for tp in trashed_projs {
                         let tpid = txt(tp, "id");
-                        list = list.child(
+                        deleted_projects = deleted_projects.child(
                             row()
                                 .p_2()
                                 .rounded_xl()
@@ -5538,6 +5583,7 @@ impl Render for Hina {
                                 )),
                         );
                     }
+                    list = list.child(deleted_projects);
                 }
             }
 
@@ -5707,13 +5753,16 @@ impl Render for Hina {
                         })
                         .on_click(cx.listener(move |h, _, w, cx| h.act(&check_key, w, cx)));
 
-                    let mut title_line = row().gap_2();
+                    let mut title_line = row().w_full().min_w_0().gap_2();
                     if let Some(tc) = theme::parse_hex_color(txt(t, "color")) {
                         title_line =
                             title_line.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(tc)));
                     }
                     title_line = title_line.child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(15.5))
                             .font_weight(FontWeight::MEDIUM)
                             .when(done, |x| x.line_through().text_color(rgb(strike)))
@@ -6549,8 +6598,9 @@ impl Render for Hina {
                     }
                 }),
             )
-            .child(sidebar)
-            .child(resize_handle)
+            .when_some(sidebar, |layout, sidebar| {
+                layout.child(sidebar).child(resize_handle)
+            })
             .child(center)
             .on_drop(cx.listener(|h, paths: &ExternalPaths, _, cx| {
                 if h.selected_task_id.is_none() || !h.draft.is_object() {
@@ -6564,14 +6614,14 @@ impl Render for Hina {
                 let photos = h.store.1.clone();
                 let profile = txt(&h.state, "id").to_owned();
                 let task = h.draft["id"].clone();
-                h.busy = true;
+                h.staging_photos += 1;
                 cx.spawn(async move |this, cx| {
                     let res = cx
                         .background_executor()
                         .spawn(async move { photos.stage(&profile, file_paths, space) })
                         .await;
                     let _ = this.update(cx, |h, cx| {
-                        h.busy = false;
+                        h.staging_photos -= 1;
                         if h.draft["id"] == task {
                             match res {
                                 Ok(files) => {
@@ -6589,7 +6639,7 @@ impl Render for Hina {
                 .detach();
             }));
 
-        if self.screen == "list" && self.selected_task_id.is_some() {
+        if has_detail {
             layout = layout.child(self.render_detail_pane(pal, cx));
         }
         layout

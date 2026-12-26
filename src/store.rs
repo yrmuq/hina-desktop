@@ -337,8 +337,11 @@ pub fn matches_view_indexed(
     visible_done_projs: &std::collections::HashSet<&str>,
 ) -> bool {
     let _ = date_id;
-    if t["deleted"] == true || del_anc.contains(txt(t, "id")) {
+    if t["deleted"] == true {
         return view == "trash";
+    }
+    if del_anc.contains(txt(t, "id")) {
+        return false;
     }
     if let Some(tag) = view.strip_prefix("tag:") {
         if t["done"] == true {
@@ -492,6 +495,9 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
             b["deleted"] == true && before.as_ref().is_some_and(|old| old["deleted"] != true);
         let restored_now =
             before.as_ref().is_some_and(|old| old["deleted"] == true) && b["deleted"] != true;
+        if local && restored_now {
+            b.as_object_mut().unwrap().remove("trashedBy");
+        }
         if moved_proj || trashed_now || restored_now {
             let root_id = txt(&b, "id").to_owned();
             let orig_proj = before
@@ -524,9 +530,7 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
                             row["trashedBy"] = b["id"].clone();
                         }
                     }
-                    if restored_now
-                        && (!local || row["trashedBy"] == b["id"] || row.get("trashedBy").is_none())
-                    {
+                    if restored_now && (!local || row["trashedBy"] == b["id"]) {
                         row["deleted"] = json!(false);
                         row.as_object_mut().unwrap().remove("trashedBy");
                     }
@@ -1553,6 +1557,18 @@ pub fn keep_copy(s: &mut V) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restoring_parent_leaves_previously_trashed_child_alone() {
+        let mut s = empty();
+        let parent = json!({"id":"p","project":"inbox","deleted":false});
+        s["tasks"] = json!([parent,{"id":"a","project":"inbox","parent":"p","deleted":true},{"id":"b","project":"inbox","parent":"p","deleted":false}]);
+        let mut trash = parent.clone();
+        trash["deleted"] = json!(true);
+        apply(&mut s, trash, false);
+        apply(&mut s, parent, false);
+        assert_eq!(s["tasks"][1]["deleted"], true);
+        assert_eq!(s["tasks"][2]["deleted"], false);
+    }
     #[test]
     fn merge_keeps_new_data_and_refuses_conflicting_title() {
         let base = json!({"title":"a","zone":"UTC"});

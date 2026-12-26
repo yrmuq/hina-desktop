@@ -15,3 +15,4 @@
 - `src/vault.rs` encrypts and migrates local SQLite profile payloads; `src/notifications.rs` dispatches timezone-aware desktop reminders (fixed offset + Linux TZif lookup) and per-project member-filtered shared activity notifications (including restore/invite).
 - TaskLayout in src/main.rs caches ordering and tree indexes for a virtual GPUI list. The instance lock and local socket forward activation and quick add. The dev workflow optimizes the packaged application.
 - Session::sync in src/store.rs pages snapshots and events, isolates rejected edits and passes mutation IDs to reconcile. The worker prepares encrypted snapshots, and the UI checks the source before committing.
+- In narrow windows the open editor temporarily hides the project sidebar. Long task names are shortened visually. Pending photo attachments keep the editor open while saving.
