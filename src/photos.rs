@@ -152,9 +152,9 @@ impl Photos {
                         ))
                         .header("authorization", format!("Bearer {}", s.access_token()))
                         .send(&bytes[..])
-                        .map_err(|_| invalid())?;
+                        .map_err(|_| "Offline".to_owned())?;
                     if !r.status().is_success() {
-                        return Err(invalid());
+                        return Err(format!("HTTP {}", r.status().as_u16()));
                     }
                     let reply: V = r.body_mut().read_json().map_err(|_| invalid())?;
                     let upload = uuid(txt(&reply, "uploadId"))?;

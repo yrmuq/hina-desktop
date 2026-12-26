@@ -176,11 +176,27 @@ fn format_reminder_mins(mins: u64) -> String {
     format!("{mins}m")
 }
 
+struct TaskLayout {
+    ordered: Vec<(usize, usize, bool)>,
+    title_by_id: std::collections::HashMap<String, usize>,
+    child_counts: std::collections::HashMap<String, (usize, usize)>,
+    hidden_sub_counts: std::collections::HashMap<String, usize>,
+    has_children_set: HashSet<String>,
+    member_colors: std::collections::HashMap<(String, String), u32>,
+    is_flat_view: bool,
+    is_date_view: bool,
+    is_manual: bool,
+}
 struct Hina {
+    layout: Option<(String, std::rc::Rc<TaskLayout>)>,
     store: Store,
     local_cfg: LocalSettings,
     catalog: Catalog,
-    state: V,
+    state: std::sync::Arc<V>,
+    original_task: V,
+    task_list: gpui::ListState,
+    local_count: usize,
+    sync_again: bool,
     screen: String, // "list" | "settings" | "project" | "edit_project" | "subproject" | "share" | "preview"
     view: String,
     selected_task_id: Option<String>,
@@ -217,7 +233,6 @@ struct Hina {
     caldav_tick: usize,
     caldav_started: Option<std::time::Instant>,
     caldav_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    task_render_limit: usize,
     session: Option<Session>,
     seed: String,
     search: String,
@@ -271,19 +286,24 @@ impl Hina {
         let autostart = desktop_env::is_autostart_enabled();
 
         cx.spawn(async move |this, cx| {
+            let mut last_day = day(0);
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(30))
                     .await;
                 if this
                     .update(cx, |h, cx| {
-                        if notifications::reminders(&mut h.state) {
+                        if notifications::reminders(std::sync::Arc::make_mut(&mut h.state)) {
                             h.store.save(&h.state);
                         }
                         if h.screen == "list" {
                             h.sync(cx);
                         }
-                        cx.notify();
+                        let today = day(0);
+                        if last_day != today {
+                            last_day = today;
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -298,6 +318,9 @@ impl Hina {
             loop {
                 let pair = this
                     .update(cx, |h, _| {
+                        if h.busy {
+                            return None;
+                        }
                         h.session
                             .clone()
                             .map(|s| (s, h.last_cursor, txt(&h.state, "id").to_owned()))
@@ -322,9 +345,13 @@ impl Hina {
                     .await;
                 if changed == Some(true) {
                     let _ = this.update(cx, |h, cx| {
-                        h.sync(cx);
-                        cx.notify();
+                        if h.last_cursor == cursor {
+                            h.sync(cx);
+                        }
                     });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
                 } else if changed.is_none() {
                     cx.background_executor()
                         .timer(Duration::from_secs(10))
@@ -411,10 +438,15 @@ impl Hina {
             .unwrap_or("")
             .to_owned();
         let mut app = Self {
+            layout: None,
+            local_count: store.local_task_count(),
+            original_task: V::Null,
+            sync_again: false,
+            task_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(160.)),
             store,
             local_cfg,
             catalog,
-            state,
+            state: std::sync::Arc::new(state),
             screen: "list".into(),
             view: "today".into(),
             selected_task_id: None,
@@ -449,7 +481,6 @@ impl Hina {
             caldav_tick: 0,
             caldav_started: None,
             caldav_cancel: None,
-            task_render_limit: 200,
             session: None,
             seed: String::new(),
             search: String::new(),
@@ -502,7 +533,6 @@ impl Hina {
 
     fn reset_account_ui_state(&mut self) {
         self.cancel_caldav();
-        self.task_render_limit = 200;
         self.last_cursor = -1;
         self.server_info.clear();
         self.user_color.clear();
@@ -584,7 +614,14 @@ impl Hina {
             self.message = "HINA-DESK01 SQLite write failed".into();
             return false;
         }
-        self.state = s;
+        if s["id"] == "local" {
+            self.local_count = rows(&s, "tasks")
+                .iter()
+                .filter(|t| t["deleted"] != true)
+                .count();
+        }
+        self.layout = None;
+        self.state = std::sync::Arc::new(s);
         true
     }
 
@@ -621,25 +658,51 @@ impl Hina {
 
     fn sync(&mut self, cx: &mut Context<Self>) {
         if self.busy {
+            self.sync_again = true;
             return;
         }
         let Some(mut session) = self.session.clone() else {
             return;
         };
         self.busy = true;
-        let state = self.state.clone();
+        self.sync_again = false;
+        let snapshot = self.state.clone();
         let photos = self.store.1.clone();
-        let n = batch(&state).len();
-        let p = rows(&state, "create").len();
-        let prev_pending = rows(&state, "pending").len();
+        let ru = self.is_ru();
         cx.spawn(async move |this, cx| {
-            let profile = txt(&state, "id").to_owned();
+            let profile = txt(&snapshot, "id").to_owned();
+            let state = snapshot.clone();
             let (result, session) = cx
                 .background_executor()
                 .spawn(async move {
                     let result = session
                         .renew(txt(&state, "id"))
-                        .and_then(|_| session.sync(&state, &photos));
+                        .and_then(|_| session.sync(&state, &photos))
+                        .map(|reply| {
+                            let same = reply["delta"] == true
+                                && ["tasks", "removed", "events", "sent", "created"]
+                                    .iter()
+                                    .all(|k| rows(&reply, k).is_empty())
+                                && ["versions", "preferences", "projects", "serverId"]
+                                    .iter()
+                                    .all(|k| reply[*k] == state[*k])
+                                && state["lastEvent"].is_number();
+                            let prepared = (!same).then(|| {
+                                let mut updated = reconcile((*state).clone(), &reply, 0, 0);
+                                let last = rows(&reply, "events")
+                                    .iter()
+                                    .filter_map(|e| e["id"].as_i64())
+                                    .max()
+                                    .unwrap_or(0)
+                                    .max(state["lastEvent"].as_i64().unwrap_or(0));
+                                updated["lastEvent"] = json!(last);
+                                let bytes = photos
+                                    .0
+                                    .encrypt(txt(&updated, "id"), updated.to_string().as_bytes());
+                                (updated, bytes)
+                            });
+                            (reply, prepared)
+                        });
                     (result, session)
                 })
                 .await;
@@ -650,38 +713,67 @@ impl Hina {
                 }
                 h.session = Some(session);
                 match result {
-                    Ok(reply) => {
+                    Ok((reply, prepared)) => {
+                        let mut dirty = !h.message.is_empty();
                         h.message.clear();
+                        if reply["protocolVersion"].as_u64().is_some_and(|v| v > 2) {
+                            h.info_banner = h.t(171).to_owned();
+                            dirty = true;
+                        }
+                        if let Some((mut updated, bytes)) = prepared {
+                            let unchanged = std::sync::Arc::ptr_eq(&snapshot, &h.state);
+                            if !unchanged {
+                                updated = reconcile((*h.state).clone(), &reply, 0, 0);
+                            }
+                            updated["lastEvent"] = h.state["lastEvent"].clone();
+                            notifications::events(&mut updated, &reply, ru);
+                            if let Some(c) = updated["preferences"]["userColor"].as_str() {
+                                h.user_color = c.to_owned();
+                            }
+                            if unchanged {
+                                if !h.store.save_blob(&profile, bytes) {
+                                    h.message = "HINA-DESK01 SQLite write failed".into();
+                                    cx.notify();
+                                    return;
+                                }
+                                h.layout = None;
+                                h.state = std::sync::Arc::new(updated);
+                            } else if !h.save(updated) {
+                                cx.notify();
+                                return;
+                            }
+                            if !rows(&reply, "failedProjects").is_empty() {
+                                h.message = if ru {
+                                    "Проект не принят. Копия сохранена."
+                                } else {
+                                    "Project rejected. Copy retained."
+                                }
+                                .into();
+                            }
+                            dirty = true;
+                        }
                         if let Some(c) = reply["cursor"].as_i64() {
                             h.last_cursor = c;
                         }
-                        if reply["protocolVersion"].as_u64().is_some_and(|v| v > 2) {
-                            h.info_banner = h.t(171).to_owned();
-                        }
-                        let mut updated = reconcile(h.state.clone(), &reply, n, p);
-                        if let Some(uc) = updated["preferences"]["userColor"].as_str() {
-                            h.user_color = uc.to_owned();
-                        }
-                        notifications::events(&mut updated, &reply, h.is_ru());
-                        let next_pending = rows(&updated, "pending").len();
-                        let next_create = rows(&updated, "create").len();
-                        let progressed = next_pending < prev_pending || next_create < p;
-                        let blocked_empty = rows(&reply, "blocked").is_empty();
-                        if h.save(updated)
-                            && progressed
-                            && blocked_empty
-                            && (next_pending > 0 || next_create > 0)
+                        if h.sync_again
+                            || !rows(&h.state, "pending").is_empty()
+                            || !rows(&h.state, "create").is_empty()
                         {
                             h.sync(cx);
                         }
+                        if dirty {
+                            cx.notify();
+                        }
                     }
-                    Err(e) if e == "HTTP 401" => h.message = h.t(106).to_owned(),
-                    Err(e) if e == "HTTP 403" => {
-                        h.message = "HINA-AUTH03 Forbidden / read-only".into()
+                    Err(e) => {
+                        h.message = if e == "HTTP 401" {
+                            h.t(106).to_owned()
+                        } else {
+                            e
+                        };
+                        cx.notify();
                     }
-                    Err(e) => h.message = e,
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -733,6 +825,7 @@ impl Hina {
     }
 
     fn open_task_detail(&mut self, b: V, win: &mut Window, cx: &mut Context<Self>) {
+        self.original_task = b.clone();
         self.selected_task_id = Some(txt(&b, "id").to_owned());
         self.preview = None;
         self.md_preview = false;
@@ -974,7 +1067,7 @@ impl Hina {
                 h.busy = false;
                 match res {
                     Ok(updated) => {
-                        let mut st = h.state.clone();
+                        let mut st = (*h.state).clone();
                         st["host"] = json!(updated.host);
                         h.save(st);
                         h.session = Some(updated);
@@ -1033,7 +1126,7 @@ impl Hina {
     }
 
     fn apply_and_sync(&mut self, b: V, project: bool, close_detail: bool, cx: &mut Context<Self>) {
-        let mut s = self.state.clone();
+        let mut s = (*self.state).clone();
         apply(&mut s, b, project);
         if self.save(s) {
             if close_detail {
@@ -1057,7 +1150,7 @@ impl Hina {
             .filter(|p| p["shared"] == true || p["showCompleted"] == true)
             .map(|p| txt(p, "id"))
             .collect();
-        let mut visible: Vec<V> = rows(&self.state, "tasks")
+        let mut visible: Vec<&V> = rows(&self.state, "tasks")
             .iter()
             .filter(|t| {
                 matches_view_indexed(
@@ -1071,7 +1164,6 @@ impl Hina {
                     &visible_done_projs,
                 )
             })
-            .cloned()
             .collect();
         visible.sort_by(|a, b| {
             txt(a, "sortOrder")
@@ -1081,29 +1173,44 @@ impl Hina {
         let Some(from) = visible.iter().position(|t| t["id"] == dragged_id) else {
             return;
         };
-        let Some(to) = visible.iter().position(|t| t["id"] == target_id) else {
+        let Some(to) = (match target_id {
+            "move_task_up" => from.checked_sub(1),
+            "move_task_down" => (from + 1 < visible.len()).then_some(from + 1),
+            _ => visible.iter().position(|t| t["id"] == target_id),
+        }) else {
             return;
         };
         let moved = visible.remove(from);
         visible.insert(to, moved);
-        let mut s = self.state.clone();
-        let mut changed_any = false;
-        for (idx, mut t) in visible.into_iter().enumerate() {
-            let next_ord = format!("{idx:06}");
-            if txt(&t, "sortOrder") != next_ord {
-                t["sortOrder"] = json!(next_ord);
-                apply(&mut s, t, false);
-                changed_any = true;
+        let mut s = (*self.state).clone();
+        let ranks: std::collections::HashMap<&str, String> = visible
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (txt(t, "id"), format!("{i:06}")))
+            .collect();
+        let online = s["id"] != "local";
+        let mut commands = Vec::new();
+        for row in s["tasks"].as_array_mut().unwrap() {
+            if let Some(rank) = ranks
+                .get(txt(row, "id"))
+                .filter(|v| row["sortOrder"] != **v)
+            {
+                let base = online.then(|| row.clone());
+                row["sortOrder"] = json!(rank);
+                if online {
+                    commands.push(json!({"mutation":uid(),"base":base,"body":row}));
+                }
             }
         }
-        if changed_any && self.save(s) {
+        s["pending"].as_array_mut().unwrap().extend(commands);
+        if self.save(s) {
             self.sync(cx);
         }
         cx.notify();
     }
 
     fn save_detail(&mut self, cx: &mut Context<Self>) {
-        if self.busy || !self.draft.is_object() {
+        if !self.draft.is_object() {
             return;
         }
         let mut b = self.draft.clone();
@@ -1151,12 +1258,20 @@ impl Hina {
 
         let sub_title = self.field(10, cx).trim().to_owned();
         let parent_for_new_sub = txt(&b, "id").to_owned();
-        let proj_for_new_sub = b["project"].clone();
 
         let cmt = self.field(12, cx).trim().to_owned();
         if !cmt.is_empty() {
             let mut comments = rows(&b, "comments").to_vec();
-            if comments.len() < 100 && cmt.len() <= 4096 {
+            if comments.len() >= 100 || cmt.len() > 4096 {
+                self.message = if self.is_ru() {
+                    "До 100 комментариев по 4096 байт"
+                } else {
+                    "Limit 100 comments, 4096 bytes each"
+                }
+                .into();
+                cx.notify();
+                return;
+            } else {
                 comments.push(json!({
                     "id": uid(),
                     "author": txt(&self.state, "login"),
@@ -1290,15 +1405,31 @@ impl Hina {
         if b["day"] != self.draft["day"] {
             b["anchorDay"] = V::Null;
         }
-        if !txt(&self.draft, "title").is_empty() && self.draft["project"] != b["project"] {
-            self.last_undo = Some((
-                txt(&self.draft, "title").to_owned(),
-                self.draft.clone(),
-                false,
-            ));
+        if !txt(&self.original_task, "title").is_empty() {
+            let current = rows(&self.state, "tasks")
+                .iter()
+                .find(|t| t["id"] == b["id"]);
+            let Some((merged, latest)) =
+                current.and_then(|t| merge_editor(&self.original_task, &b, t).map(|v| (v, t)))
+            else {
+                self.message = if self.is_ru() {
+                    "Задача изменилась. Черновик оставлен открытым."
+                } else {
+                    "Task changed. Draft kept open."
+                }
+                .into();
+                cx.notify();
+                return;
+            };
+            b = merged;
+            if latest["project"] != b["project"] {
+                self.last_undo = Some((txt(latest, "title").to_owned(), latest.clone(), false));
+            }
         }
         let d_check = txt(&b, "day");
         if txt(&b, "title").is_empty()
+            || txt(&b, "title").len() > 2000
+            || sub_title.len() > 2000
             || ((!d_check.is_empty() || b["daily"] == true)
                 && d_check.parse::<chrono::NaiveDate>().is_err())
             || (!txt(&b, "time").is_empty()
@@ -1309,10 +1440,10 @@ impl Hina {
             return;
         }
         if !sub_title.is_empty() && sub_title.len() <= 2000 {
-            let mut s = self.state.clone();
+            let mut s = (*self.state).clone();
             let mut child = json!({
                 "id": uid(),
-                "project": proj_for_new_sub,
+                "project": b["project"],
                 "parent": parent_for_new_sub,
                 "title": sub_title,
                 "done": false,
@@ -1362,6 +1493,75 @@ impl Hina {
         }
     }
 
+    // Online destructive actions and project preferences are committed only by the server.
+    fn confirmed(&mut self, ops: Vec<(&'static str, String, Option<V>)>, cx: &mut Context<Self>) {
+        let Some(mut session) = self.session.clone() else {
+            self.message = self.t(106).to_owned();
+            cx.notify();
+            return;
+        };
+        if self.busy
+            || !rows(&self.state, "pending").is_empty()
+            || !rows(&self.state, "create").is_empty()
+        {
+            self.message = if self.is_ru() {
+                "Дождись синхронизации и повтори"
+            } else {
+                "Wait for sync and try again"
+            }
+            .into();
+            if !self.busy {
+                self.sync(cx);
+            }
+            cx.notify();
+            return;
+        }
+        let profile = txt(&self.state, "id").to_owned();
+        let check = profile.clone();
+        self.busy = true;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    session.renew(&profile)?;
+                    let mut answer = V::Null;
+                    for (method, path, data) in ops {
+                        answer = session.call_method(method, &path, data.as_ref())?;
+                    }
+                    Ok::<V, String>(answer)
+                })
+                .await;
+            let _ = this.update(cx, |h, cx| {
+                h.busy = false;
+                if h.state["id"] != check {
+                    return;
+                }
+                match res {
+                    Err(e) => h.message = e,
+                    Ok(reply) => {
+                        if reply["removedIds"].is_array() {
+                            let mut s = (*h.state).clone();
+                            for (table, key) in
+                                [("tasks", "removedIds"), ("projects", "removedProjects")]
+                            {
+                                let ids: HashSet<_> =
+                                    rows(&reply, key).iter().filter_map(V::as_str).collect();
+                                s[table]
+                                    .as_array_mut()
+                                    .unwrap()
+                                    .retain(|v| !ids.contains(txt(v, "id")));
+                            }
+                            h.save(s);
+                        }
+                        h.sync(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn act(&mut self, a: &str, win: &mut Window, cx: &mut Context<Self>) {
         let (op, id) = a.split_once(':').unwrap_or((a, ""));
         if !matches!(op, "toggle_sort_menu" | "toggle_project_menu") {
@@ -1373,7 +1573,6 @@ impl Hina {
                 self.view = id.to_owned();
                 self.screen = "list".into();
                 self.selected_task_id = None;
-                self.task_render_limit = 200;
                 self.search_open = false;
                 self.search.clear();
                 if let Some(si) = &self.search_input {
@@ -1388,13 +1587,9 @@ impl Hina {
             "close_search" => {
                 self.search_open = false;
                 self.search.clear();
-                self.task_render_limit = 200;
                 if let Some(si) = &self.search_input {
                     si.update(cx, |s, cx| s.set_value("", win, cx));
                 }
-            }
-            "show_more_tasks" => {
-                self.task_render_limit = self.task_render_limit.saturating_add(200);
             }
             "toggle_sort_menu" => {
                 self.sort_menu_open = !self.sort_menu_open;
@@ -1524,8 +1719,15 @@ impl Hina {
             }
             "migrate_local" if !self.busy && self.session.is_some() => {
                 let local = self.store.load("local");
-                let mut s = self.state.clone();
-                let (ap, at) = migrate_local_to_account(&local, &mut s, Some(&self.store.1));
+                let mut s = (*self.state).clone();
+                let (ap, at) = match migrate_local_to_account(&local, &mut s, Some(&self.store.1)) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.message = e;
+                        cx.notify();
+                        return;
+                    }
+                };
                 if at > 0 || ap > 0 {
                     if self.save(s) {
                         self.local_migration_dismissed = true;
@@ -1534,126 +1736,100 @@ impl Hina {
                     }
                 }
             }
-            "archive_project" => {
-                let pid = self.view.clone();
-                let mut next_val = true;
-                let mut s = self.state.clone();
-                if let Some(arr) = s["projects"].as_array_mut() {
-                    if let Some(slot) = arr.iter_mut().find(|p| p["id"] == pid) {
-                        next_val = slot["archived"] != true;
-                        slot["archived"] = json!(next_val);
+            "retry_project" if !self.busy => {
+                let mut s = (*self.state).clone();
+                if let Some(drafts) = s["projectDrafts"].as_array_mut().filter(|v| !v.is_empty()) {
+                    let item = drafts.remove(0);
+                    apply(&mut s, item, true);
+                    if self.save(s) {
+                        self.sync(cx);
                     }
                 }
-                self.save(s);
-                if let Some(mut session) = self.session.clone() {
-                    let profile = txt(&self.state, "id").to_owned();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = session.renew(&profile);
-                            let _ = session.call_method(
+            }
+            "archive_project" => {
+                let pid = self.view.clone();
+                let mut s = (*self.state).clone();
+                if let Some(p) = s["projects"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|p| p["id"] == pid)
+                {
+                    let archived = p["archived"] != true;
+                    if self.state["id"] == "local" {
+                        p["archived"] = json!(archived);
+                        if self.save(s) && archived {
+                            self.view = "today".into();
+                        }
+                    } else {
+                        self.confirmed(
+                            vec![(
                                 "PATCH",
-                                &format!("projects/{pid}"),
-                                Some(&json!({"archived": next_val})),
-                            );
-                        })
-                        .detach();
-                }
-                if next_val {
-                    self.view = "today".into();
+                                format!("projects/{pid}"),
+                                Some(json!({"archived":archived})),
+                            )],
+                            cx,
+                        );
+                    }
                 }
             }
             "restore_project" => {
-                let pid = id.to_owned();
-                let mut s = self.state.clone();
-                if let Some(arr) = s["projects"].as_array_mut() {
-                    if let Some(slot) = arr.iter_mut().find(|p| p["id"] == pid) {
-                        slot["deleted"] = json!(false);
-                    }
-                }
-                self.save(s);
-                if let Some(mut session) = self.session.clone() {
-                    let profile = txt(&self.state, "id").to_owned();
-                    cx.spawn(async move |this, cx| {
-                        let res = cx
-                            .background_executor()
-                            .spawn(async move {
-                                session.renew(&profile)?;
-                                session.call_method(
-                                    "POST",
-                                    &format!("projects/{pid}/restore"),
-                                    Some(&json!({})),
-                                )
-                            })
-                            .await;
-                        let _ = this.update(cx, |h, cx| {
-                            match res {
-                                Ok(_) => h.sync(cx),
-                                Err(e) => h.message = e,
+                if self.state["id"] != "local" {
+                    self.confirmed(
+                        vec![("POST", format!("projects/{id}/restore"), Some(json!({})))],
+                        cx,
+                    );
+                } else {
+                    let mut s = (*self.state).clone();
+                    let group = rows(&s, "projects")
+                        .iter()
+                        .find(|p| p["id"] == id)
+                        .and_then(|p| p["trashGroup"].as_str())
+                        .map(str::to_owned);
+                    for key in ["projects", "tasks"] {
+                        for row in s[key].as_array_mut().unwrap() {
+                            if (key == "projects" && row["id"] == id)
+                                || group.as_ref().is_some_and(|g| row["trashGroup"] == *g)
+                            {
+                                row["deleted"] = json!(false);
+                                row.as_object_mut().unwrap().remove("trashGroup");
                             }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
+                        }
+                    }
+                    self.save(s);
                 }
             }
-            "purge_trash" => {
-                let mut s = self.state.clone();
-                let count = purge_trash_local(&mut s);
-                self.save(s);
-                if let Some(mut session) = self.session.clone() {
-                    let profile = txt(&self.state, "id").to_owned();
-                    cx.spawn(async move |this, cx| {
-                        let _ = cx
-                            .background_executor()
-                            .spawn(async move {
-                                let _ = session.renew(&profile);
-                                session.call_method("POST", "trash/purge", Some(&json!({})))
-                            })
-                            .await;
-                        let _ = this.update(cx, |h, cx| {
-                            h.sync(cx);
-                            cx.notify();
+            "purge_trash" | "purge_task" => {
+                if self.state["id"] != "local" {
+                    self.confirmed(
+                        vec![if op == "purge_task" {
+                            ("DELETE", format!("trash/{id}"), None)
+                        } else {
+                            ("POST", "trash/purge".into(), Some(json!({})))
+                        }],
+                        cx,
+                    );
+                } else {
+                    let mut s = (*self.state).clone();
+                    if op == "purge_trash" {
+                        purge_trash_local(&mut s);
+                    } else {
+                        let ids = descendant_ids(&s, id);
+                        s["tasks"].as_array_mut().unwrap().retain(|t| {
+                            t["deleted"] != true
+                                || (t["id"] != id && !ids.iter().any(|d| t["id"] == *d))
                         });
-                    })
-                    .detach();
-                }
-                self.info_banner = format!("{}: {count}", self.t(141));
-            }
-            "purge_task" => {
-                let tid = id.to_owned();
-                let mut s = self.state.clone();
-                let descs = descendant_ids(&s, &tid);
-                let trashed_drop: std::collections::HashSet<String> = rows(&s, "tasks")
-                    .iter()
-                    .filter(|t| {
-                        let x = txt(t, "id");
-                        (x == tid || descs.iter().any(|d| d == x)) && t["deleted"] == true
-                    })
-                    .map(|t| txt(t, "id").to_owned())
-                    .collect();
-                if let Some(arr) = s["tasks"].as_array_mut() {
-                    arr.retain(|t| !trashed_drop.contains(txt(t, "id")));
-                }
-                if let Some(arr) = s["pending"].as_array_mut() {
-                    arr.retain(|c| !trashed_drop.contains(txt(&c["body"], "id")));
-                }
-                self.save(s);
-                if let Some(mut session) = self.session.clone() {
-                    let profile = txt(&self.state, "id").to_owned();
-                    cx.spawn(async move |this, cx| {
-                        let _ = cx
-                            .background_executor()
-                            .spawn(async move {
-                                let _ = session.renew(&profile);
-                                session.call_method("DELETE", &format!("trash/{tid}"), None)
-                            })
-                            .await;
-                        let _ = this.update(cx, |h, cx| {
-                            h.sync(cx);
-                            cx.notify();
-                        });
-                    })
-                    .detach();
+                    }
+                    let surviving: HashSet<_> = rows(&s, "tasks")
+                        .iter()
+                        .map(|t| txt(t, "id").to_owned())
+                        .collect();
+                    for t in s["tasks"].as_array_mut().unwrap() {
+                        if !surviving.contains(txt(t, "parent")) {
+                            t.as_object_mut().unwrap().remove("parent");
+                        }
+                    }
+                    self.save(s);
                 }
             }
             "move_proj_up" | "move_proj_down" => {
@@ -1687,7 +1863,7 @@ impl Hina {
                         let moved = siblings.remove(pos);
                         siblings.insert(to, moved);
                         let mut updates = Vec::new();
-                        let mut s = self.state.clone();
+                        let mut s = (*self.state).clone();
                         for (idx, p) in siblings.iter().enumerate() {
                             let pid = txt(p, "id").to_owned();
                             let ord = format!("{idx:04}");
@@ -1698,28 +1874,29 @@ impl Hina {
                                 }
                             }
                         }
-                        self.save(s);
-                        if let Some(mut session) = self.session.clone() {
-                            let profile = txt(&self.state, "id").to_owned();
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let _ = session.renew(&profile);
-                                    for (pid, ord) in updates {
-                                        let _ = session.call_method(
+                        if self.state["id"] == "local" {
+                            self.save(s);
+                        } else {
+                            self.confirmed(
+                                updates
+                                    .into_iter()
+                                    .map(|(pid, ord)| {
+                                        (
                                             "PATCH",
-                                            &format!("projects/{pid}"),
-                                            Some(&json!({"sortOrder": ord})),
-                                        );
-                                    }
-                                })
-                                .detach();
+                                            format!("projects/{pid}"),
+                                            Some(json!({"sortOrder":ord})),
+                                        )
+                                    })
+                                    .collect(),
+                                cx,
+                            );
                         }
                     }
                 }
             }
             "user_color" => {
                 self.user_color = id.to_owned();
-                let mut s = self.state.clone();
+                let mut s = (*self.state).clone();
                 s["preferences"]["userColor"] = json!(id);
                 self.save(s);
                 if let Some(mut session) = self.session.clone() {
@@ -1830,34 +2007,25 @@ impl Hina {
                             .detach();
                         }
                     } else {
-                        self.apply_and_sync(prev, false, false, cx);
+                        if self.state["id"] == "local"
+                            && prev["daily"] == true
+                            && prev["done"] != true
+                        {
+                            let mut s = (*self.state).clone();
+                            if !undo_repeat(&mut s, &prev) {
+                                self.message = "HTTP 409".into();
+                                cx.notify();
+                                return;
+                            }
+                            apply(&mut s, prev, false);
+                            self.save(s);
+                        } else {
+                            self.apply_and_sync(prev, false, false, cx);
+                        }
                     }
                 }
             }
-            "move_task_up" | "move_task_down" => {
-                let now = day(0);
-                let next = day(1);
-                let mut visible: Vec<&V> = rows(&self.state, "tasks")
-                    .iter()
-                    .filter(|t| matches_view(&self.state, t, &self.view, &now, &next))
-                    .collect();
-                visible.sort_by(|a, b| {
-                    txt(a, "sortOrder")
-                        .cmp(txt(b, "sortOrder"))
-                        .then_with(|| txt(a, "day").cmp(txt(b, "day")))
-                });
-                if let Some(pos) = visible.iter().position(|t| txt(t, "id") == id) {
-                    let target_pos = if op == "move_task_up" {
-                        pos.saturating_sub(1)
-                    } else {
-                        (pos + 1).min(visible.len().saturating_sub(1))
-                    };
-                    if target_pos != pos {
-                        let target_id = txt(visible[target_pos], "id").to_owned();
-                        self.reorder_task_to(id, &target_id, cx);
-                    }
-                }
-            }
+            "move_task_up" | "move_task_down" => self.reorder_task_to(id, op, cx),
             "autostart" => {
                 let target = !self.autostart;
                 match desktop_env::set_autostart(target) {
@@ -1866,25 +2034,15 @@ impl Hina {
                 }
             }
             "sort" => {
-                let mut s = self.state.clone();
-                if !s["preferences"].is_object() {
-                    s["preferences"] = json!({});
-                }
-                s["preferences"]["sortMode"] = json!(id);
-                self.save(s);
-                if let Some(mut session) = self.session.clone() {
-                    let profile = txt(&self.state, "id").to_owned();
-                    let mode = id.to_owned();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = session.renew(&profile);
-                            let _ = session.call_method(
-                                "PATCH",
-                                "preferences",
-                                Some(&json!({"sortMode": mode})),
-                            );
-                        })
-                        .detach();
+                if self.state["id"] == "local" {
+                    let mut s = (*self.state).clone();
+                    s["preferences"]["sortMode"] = json!(id);
+                    self.save(s);
+                } else {
+                    self.confirmed(
+                        vec![("PATCH", "preferences".into(), Some(json!({"sortMode":id})))],
+                        cx,
+                    );
                 }
             }
             "toggle_show_completed" => {
@@ -1895,7 +2053,7 @@ impl Hina {
                 {
                     let next_val = proj["showCompleted"] != true;
                     proj["showCompleted"] = json!(next_val);
-                    let mut s = self.state.clone();
+                    let mut s = (*self.state).clone();
                     if let Some(arr) = s["projects"].as_array_mut() {
                         if let Some(slot) = arr.iter_mut().find(|p| p["id"] == self.view) {
                             *slot = proj;
@@ -1947,7 +2105,7 @@ impl Hina {
                     cx.notify();
                     return;
                 }
-                let mut s = self.state.clone();
+                let mut s = (*self.state).clone();
                 if !s["preferences"].is_object() {
                     s["preferences"] = json!({});
                 }
@@ -1967,7 +2125,7 @@ impl Hina {
                 self.info_banner = "Preferences saved.".into();
             }
             "bind_inbox" | "bind_date" => {
-                let mut s = self.state.clone();
+                let mut s = (*self.state).clone();
                 if !s["preferences"].is_object() {
                     s["preferences"] = json!({});
                 }
@@ -2209,7 +2367,7 @@ impl Hina {
                 }
                 self.reset_account_ui_state();
                 self.store.select("local");
-                self.state = self.store.load("local");
+                self.state = std::sync::Arc::new(self.store.load("local"));
                 self.view = "today".into();
                 self.back();
             }
@@ -2217,7 +2375,7 @@ impl Hina {
                 self.session = None;
                 self.reset_account_ui_state();
                 self.store.select("local");
-                self.state = self.store.load("local");
+                self.state = std::sync::Arc::new(self.store.load("local"));
                 self.view = "today".into();
                 self.back();
             }
@@ -2522,7 +2680,7 @@ impl Hina {
                 .detach();
             }
             "import" => {
-                let mut s = self.state.clone();
+                let mut s = (*self.state).clone();
                 let preview_draft = std::mem::take(&mut self.draft);
                 let banner = if txt(&preview_draft, "source") == "caldav" {
                     let (ap, at) = caldav::include_grouped(&mut s, &preview_draft);
@@ -2532,7 +2690,6 @@ impl Hina {
                     self.t(134).to_owned()
                 };
                 if self.save(s) {
-                    self.task_render_limit = 200;
                     self.back();
                     self.info_banner = banner;
                     self.view = "inbox".into();
@@ -2542,7 +2699,7 @@ impl Hina {
                 }
             }
             "copy" if !rows(&self.state, "drafts").is_empty() => {
-                let mut s = self.state.clone();
+                let mut s = (*self.state).clone();
                 keep_copy(&mut s);
                 if self.save(s) {
                     self.sync(cx);
@@ -2751,7 +2908,12 @@ impl Hina {
             }
             "delete_project" => {
                 let pid = self.view.clone();
-                let mut s = self.state.clone();
+                if self.state["id"] != "local" {
+                    self.confirmed(vec![("DELETE", format!("projects/{pid}"), None)], cx);
+                    return;
+                }
+                let group = uid();
+                let mut s = (*self.state).clone();
                 let mut drop_projs: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 drop_projs.insert(pid.clone());
@@ -2768,43 +2930,21 @@ impl Hina {
                 }
                 if let Some(arr) = s["projects"].as_array_mut() {
                     for p in arr.iter_mut() {
-                        if drop_projs.contains(txt(p, "id")) {
+                        if p["deleted"] != true && drop_projs.contains(txt(p, "id")) {
+                            p["trashGroup"] = json!(group);
                             p["deleted"] = json!(true);
                         }
                     }
                 }
                 if let Some(arr) = s["tasks"].as_array_mut() {
                     for t in arr.iter_mut() {
-                        if drop_projs.contains(txt(t, "project")) {
+                        if t["deleted"] != true && drop_projs.contains(txt(t, "project")) {
+                            t["trashGroup"] = json!(group);
                             t["deleted"] = json!(true);
                         }
                     }
                 }
                 self.save(s);
-                if let Some(mut session) = self.session.clone() {
-                    let profile = txt(&self.state, "id").to_owned();
-                    let profile_check = profile.clone();
-                    cx.spawn(async move |this, cx| {
-                        let res = cx
-                            .background_executor()
-                            .spawn(async move {
-                                let _ = session.renew(&profile);
-                                session.call_method("DELETE", &format!("projects/{pid}"), None)
-                            })
-                            .await;
-                        let _ = this.update(cx, |h, cx| {
-                            if h.state["id"] != profile_check {
-                                return;
-                            }
-                            if let Err(e) = res {
-                                h.message = e;
-                            }
-                            h.sync(cx);
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }
                 self.view = "today".into();
                 self.back();
             }
@@ -2838,7 +2978,7 @@ impl Hina {
                     let description = self.field(2, cx).trim().to_owned();
                     if self.screen == "edit_project" {
                         let pid = txt(&self.draft, "id").to_owned();
-                        let mut s = self.state.clone();
+                        let mut s = (*self.state).clone();
                         if let Some(arr) = s["projects"].as_array_mut() {
                             if let Some(slot) = arr.iter_mut().find(|p| p["id"] == pid) {
                                 slot["name"] = json!(name);
@@ -2947,6 +3087,9 @@ impl Hina {
                             o.remove("reminders");
                         }
                         self.draft["offset"] = json!("");
+                        for i in 7..=9 {
+                            self.inputs[i].update(cx, |field, cx| field.set_value("", win, cx));
+                        }
                     } else {
                         self.draft["reminders"] = json!(list);
                         self.draft["offset"] = json!(list[0].to_string());
@@ -4791,10 +4934,10 @@ impl Hina {
                 );
             }
 
-            if self.store.local_task_count() > 0 {
+            if self.local_count > 0 {
                 view = view.child(row().mt_2().child(self.btn(
                     "migrate_local",
-                    format!("{} ({})", self.t(157), self.store.local_task_count()),
+                    format!("{} ({})", self.t(157), self.local_count),
                     false,
                     pal,
                     cx,
@@ -5056,9 +5199,9 @@ impl Render for Hina {
         if self.session.is_some()
             && !self.local_migration_dismissed
             && self.screen == "list"
-            && self.store.local_task_count() > 0
+            && self.local_count > 0
         {
-            let cnt = self.store.local_task_count();
+            let cnt = self.local_count;
             center = center.child(
                 row()
                     .p_2()
@@ -5075,6 +5218,20 @@ impl Render for Hina {
                     .child(self.btn("migrate_local", self.t(157).to_owned(), true, pal, cx))
                     .child(self.btn("dismiss_local_migration", "×", false, pal, cx)),
             );
+        }
+        if let Some(project) = rows(&self.state, "projectDrafts").first() {
+            let label = if self.is_ru() {
+                "Повторить создание проекта"
+            } else {
+                "Retry creating project"
+            };
+            center = center.child(self.btn(
+                "retry_project",
+                format!("{label} · {}", txt(project, "name")),
+                true,
+                pal,
+                cx,
+            ));
         }
         if !self.info_banner.is_empty() {
             center = center.child(
@@ -5099,87 +5256,247 @@ impl Render for Hina {
         if self.screen == "settings" {
             center = center.child(self.render_settings(pal, cx));
         } else if self.screen == "list" {
-            let all_task_rows = rows(&self.state, "tasks");
-            let del_anc = deleted_ancestor_ids(&self.state);
-            let inbox_id = bound(&self.state, "inbox");
-            let date_id = bound(&self.state, "date");
-            let visible_done_projs: HashSet<&str> = rows(&self.state, "projects")
-                .iter()
-                .filter(|p| p["shared"] == true || p["showCompleted"] == true)
-                .map(|p| txt(p, "id"))
-                .collect();
-            let mut title_by_id: std::collections::HashMap<&str, &str> =
-                std::collections::HashMap::with_capacity(all_task_rows.len());
-            let mut child_counts: std::collections::HashMap<&str, (usize, usize)> =
-                std::collections::HashMap::new();
-            for row in all_task_rows {
-                title_by_id.insert(txt(row, "id"), txt(row, "title"));
-                if row["deleted"] != true {
-                    let par = txt(row, "parent");
-                    if !par.is_empty() {
-                        let entry = child_counts.entry(par).or_default();
-                        entry.1 += 1;
-                        if row["done"] == true {
-                            entry.0 += 1;
+            let key = format!(
+                "{:p}|{:?}",
+                std::sync::Arc::as_ptr(&self.state),
+                (
+                    &self.view,
+                    &self.search,
+                    &now,
+                    &sort_mode,
+                    &self.expanded_date_tasks,
+                    &self.collapsed_tasks,
+                    &self.show_all_subtasks_tasks
+                )
+            );
+            let layout = self
+                .layout
+                .as_ref()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, layout)| layout.clone())
+                .unwrap_or_else(|| {
+                    let all_task_rows = rows(&self.state, "tasks");
+                    let del_anc = deleted_ancestor_ids(&self.state);
+                    let inbox_id = bound(&self.state, "inbox");
+                    let date_id = bound(&self.state, "date");
+                    let visible_done_projs: HashSet<&str> = rows(&self.state, "projects")
+                        .iter()
+                        .filter(|p| p["shared"] == true || p["showCompleted"] == true)
+                        .map(|p| txt(p, "id"))
+                        .collect();
+                    let mut title_by_id: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::with_capacity(all_task_rows.len());
+                    let mut child_counts: std::collections::HashMap<String, (usize, usize)> =
+                        std::collections::HashMap::new();
+                    for (i, row) in all_task_rows.iter().enumerate() {
+                        title_by_id.insert(txt(row, "id").to_owned(), i);
+                        if row["deleted"] != true {
+                            let par = txt(row, "parent");
+                            if !par.is_empty() {
+                                let entry = child_counts.entry(par.to_owned()).or_default();
+                                entry.1 += 1;
+                                if row["done"] == true {
+                                    entry.0 += 1;
+                                }
+                            }
                         }
                     }
-                }
-            }
-            let mut tasks: Vec<&V> = all_task_rows
-                .iter()
-                .filter(|t| {
-                    if self.search.is_empty() {
-                        matches_view_indexed(
-                            t,
-                            &self.view,
-                            &now,
-                            &next,
-                            &del_anc,
-                            &inbox_id,
-                            &date_id,
-                            &visible_done_projs,
-                        )
-                    } else {
-                        t["deleted"] != true
-                            && !del_anc.contains(txt(t, "id"))
-                            && (["title", "description"]
-                                .iter()
-                                .any(|k| txt(t, k).to_lowercase().contains(&self.search))
-                                || task_tags(t)
-                                    .iter()
-                                    .any(|tg| tg.to_lowercase().contains(&self.search)))
+                    let mut tasks: Vec<&V> = all_task_rows
+                        .iter()
+                        .filter(|t| {
+                            if self.search.is_empty() {
+                                matches_view_indexed(
+                                    t,
+                                    &self.view,
+                                    &now,
+                                    &next,
+                                    &del_anc,
+                                    &inbox_id,
+                                    &date_id,
+                                    &visible_done_projs,
+                                )
+                            } else {
+                                t["deleted"] != true
+                                    && !del_anc.contains(txt(t, "id"))
+                                    && (["title", "description"]
+                                        .iter()
+                                        .any(|k| txt(t, k).to_lowercase().contains(&self.search))
+                                        || task_tags(t)
+                                            .iter()
+                                            .any(|tg| tg.to_lowercase().contains(&self.search)))
+                            }
+                        })
+                        .collect();
+                    match sort_mode.as_str() {
+                        "priority" => tasks
+                            .sort_by_key(|t| (t["priority"].as_i64().unwrap_or(4), txt(t, "day"))),
+                        "title" => tasks.sort_by_key(|t| txt(t, "title").to_lowercase()),
+                        "date" => tasks
+                            .sort_by_key(|t| (txt(t, "day"), t["priority"].as_i64().unwrap_or(4))),
+                        _ => tasks.sort_by(|a, b| {
+                            txt(a, "sortOrder")
+                                .cmp(txt(b, "sortOrder"))
+                                .then_with(|| txt(a, "day").cmp(txt(b, "day")))
+                        }),
                     }
-                })
-                .collect();
-            match sort_mode.as_str() {
-                "priority" => {
-                    tasks.sort_by_key(|t| (t["priority"].as_i64().unwrap_or(4), txt(t, "day")))
-                }
-                "title" => tasks.sort_by_key(|t| txt(t, "title").to_lowercase()),
-                "date" => {
-                    tasks.sort_by_key(|t| (txt(t, "day"), t["priority"].as_i64().unwrap_or(4)))
-                }
-                _ => tasks.sort_by(|a, b| {
-                    txt(a, "sortOrder")
-                        .cmp(txt(b, "sortOrder"))
-                        .then_with(|| txt(a, "day").cmp(txt(b, "day")))
-                }),
-            }
-            if self.view == "today" && self.search.is_empty() {
-                tasks.sort_by_key(|t| {
-                    let late = !txt(t, "day").is_empty()
-                        && txt(t, "day") < now.as_str()
-                        && t["done"] != true;
-                    !late
-                });
-            }
+                    if self.view == "today" && self.search.is_empty() {
+                        tasks.sort_by_key(|t| {
+                            let late = !txt(t, "day").is_empty()
+                                && txt(t, "day") < now.as_str()
+                                && t["done"] != true;
+                            !late
+                        });
+                    }
 
-            let mut list = column()
-                .flex_1()
-                .id("tasks")
-                .overflow_y_scroll()
-                .gap(px(6.))
-                .pb(px(84.));
+                    let is_date_view = self.search.is_empty()
+                        && matches!(self.view.as_str(), "today" | "tomorrow" | "next");
+                    let mut live_children_map: std::collections::HashMap<&str, Vec<&V>> =
+                        std::collections::HashMap::new();
+                    for row in all_task_rows {
+                        let include = if self.view == "trash" && self.search.is_empty() {
+                            row["deleted"] == true
+                        } else {
+                            row["deleted"] != true && !del_anc.contains(txt(row, "id"))
+                        };
+                        if include {
+                            let par = txt(row, "parent");
+                            if !par.is_empty() {
+                                live_children_map.entry(par).or_default().push(row);
+                            }
+                        }
+                    }
+                    for ch in live_children_map.values_mut() {
+                        ch.sort_by(|a, b| {
+                            txt(a, "sortOrder")
+                                .cmp(txt(b, "sortOrder"))
+                                .then_with(|| txt(a, "day").cmp(txt(b, "day")))
+                                .then_with(|| txt(a, "title").cmp(txt(b, "title")))
+                        });
+                    }
+                    let has_children_set: HashSet<String> =
+                        live_children_map.keys().map(|k| (*k).to_owned()).collect();
+                    let mut hidden_sub_counts: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::new();
+                    let is_expanded_for = |tid: &str| -> bool {
+                        if is_date_view {
+                            self.expanded_date_tasks.contains(tid)
+                        } else {
+                            !self.collapsed_tasks.contains(tid)
+                        }
+                    };
+                    let visible_ids: HashSet<&str> = tasks.iter().map(|t| txt(t, "id")).collect();
+                    let mut roots: Vec<&V> = Vec::new();
+                    for t in &tasks {
+                        let par = txt(t, "parent");
+                        if !par.is_empty() && visible_ids.contains(par) {
+                            continue;
+                        }
+                        roots.push(*t);
+                    }
+                    let mut ordered_tasks: Vec<(&V, usize)> = Vec::new();
+                    let mut visited: HashSet<&str> = HashSet::new();
+                    let mut stack: Vec<(&V, usize, &str, bool)> = roots
+                        .into_iter()
+                        .rev()
+                        .map(|t| {
+                            let tid = txt(t, "id");
+                            (
+                                t,
+                                0,
+                                txt(t, "day"),
+                                self.show_all_subtasks_tasks.contains(tid),
+                            )
+                        })
+                        .collect();
+                    while let Some((cur, depth, eff_parent_day, show_all_branch)) = stack.pop() {
+                        let cid = txt(cur, "id");
+                        if !visited.insert(cid) {
+                            continue;
+                        }
+                        ordered_tasks.push((cur, depth.min(6)));
+                        if is_expanded_for(cid) {
+                            if let Some(ch) = live_children_map.get(cid) {
+                                let effective_day = if txt(cur, "day").is_empty() {
+                                    eff_parent_day
+                                } else {
+                                    txt(cur, "day")
+                                };
+                                let branch_show_all =
+                                    show_all_branch || self.show_all_subtasks_tasks.contains(cid);
+                                let mut hidden = 0usize;
+                                let mut push_list = Vec::new();
+                                for c in ch {
+                                    let cday = txt(c, "day");
+                                    let ok = !is_date_view
+                                        || branch_show_all
+                                        || effective_day.is_empty()
+                                        || cday.is_empty()
+                                        || cday == effective_day;
+                                    if ok {
+                                        push_list.push(*c);
+                                    } else {
+                                        hidden += 1;
+                                    }
+                                }
+                                if hidden > 0 {
+                                    hidden_sub_counts.insert(cid.to_owned(), hidden);
+                                }
+                                for c in push_list.into_iter().rev() {
+                                    stack.push((c, depth + 1, effective_day, branch_show_all));
+                                }
+                            }
+                        }
+                    }
+                    let is_flat_view = !self.search.is_empty()
+                        || matches!(
+                            self.view.as_str(),
+                            "today" | "tomorrow" | "next" | "recurring" | "completed" | "trash"
+                        )
+                        || self.view.starts_with("tag:");
+
+                    let is_manual = sort_mode == "manual";
+
+                    let mut member_colors: std::collections::HashMap<(String, String), u32> =
+                        std::collections::HashMap::new();
+                    for p in rows(&self.state, "projects") {
+                        let pid = txt(p, "id");
+                        if let Some(ms) = p["members"].as_array() {
+                            for m in ms {
+                                if let Some(c) = theme::parse_hex_color(txt(m, "color")) {
+                                    member_colors
+                                        .insert((pid.to_owned(), txt(m, "login").to_owned()), c);
+                                }
+                            }
+                        }
+                    }
+                    let mut group = None;
+                    let ordered = ordered_tasks
+                        .into_iter()
+                        .map(|(t, depth)| {
+                            let late = !txt(t, "day").is_empty()
+                                && txt(t, "day") < now.as_str()
+                                && t["done"] != true;
+                            let header = depth == 0 && group != Some(late);
+                            if header {
+                                group = Some(late);
+                            }
+                            (title_by_id[txt(t, "id")], depth, header)
+                        })
+                        .collect();
+                    std::rc::Rc::new(TaskLayout {
+                        ordered,
+                        title_by_id,
+                        child_counts,
+                        hidden_sub_counts,
+                        has_children_set,
+                        member_colors,
+                        is_flat_view,
+                        is_date_view,
+                        is_manual,
+                    })
+                });
+            self.layout = Some((key, layout.clone()));
+            let mut list = column().flex_1().id("tasks").min_h_0().gap(px(6.));
 
             if self.view == "trash" && self.search.is_empty() {
                 let trashed_projs: Vec<&V> = rows(&self.state, "projects")
@@ -5224,7 +5541,7 @@ impl Render for Hina {
                 }
             }
 
-            if tasks.is_empty() {
+            if layout.ordered.is_empty() {
                 list = list.child(
                     div()
                         .py_8()
@@ -5234,434 +5551,345 @@ impl Render for Hina {
                 );
             }
 
-            let is_date_view = self.search.is_empty()
-                && matches!(self.view.as_str(), "today" | "tomorrow" | "next");
-            let mut live_children_map: std::collections::HashMap<&str, Vec<&V>> =
-                std::collections::HashMap::new();
-            for row in all_task_rows {
-                if row["deleted"] != true && !del_anc.contains(txt(row, "id")) {
-                    let par = txt(row, "parent");
-                    if !par.is_empty() {
-                        live_children_map.entry(par).or_default().push(row);
-                    }
-                }
+            let entity = cx.entity();
+            let now = now.clone();
+            let state = self.state.clone();
+            if self.task_list.item_count() != layout.ordered.len() {
+                self.task_list.reset(layout.ordered.len());
             }
-            for ch in live_children_map.values_mut() {
-                ch.sort_by(|a, b| {
-                    txt(a, "sortOrder")
-                        .cmp(txt(b, "sortOrder"))
-                        .then_with(|| txt(a, "day").cmp(txt(b, "day")))
-                        .then_with(|| txt(a, "title").cmp(txt(b, "title")))
-                });
-            }
-            let has_children_set: HashSet<String> =
-                live_children_map.keys().map(|k| (*k).to_owned()).collect();
-            let mut hidden_sub_counts: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            let is_expanded_for = |tid: &str| -> bool {
-                if is_date_view {
-                    self.expanded_date_tasks.contains(tid)
-                } else {
-                    !self.collapsed_tasks.contains(tid)
-                }
-            };
-            let visible_ids: HashSet<&str> = tasks.iter().map(|t| txt(t, "id")).collect();
-            let mut roots: Vec<&V> = Vec::new();
-            for t in &tasks {
-                let par = txt(t, "parent");
-                if !par.is_empty() && visible_ids.contains(par) {
-                    continue;
-                }
-                roots.push(*t);
-            }
-            let mut ordered_tasks: Vec<(&V, usize)> = Vec::new();
-            let mut visited: HashSet<&str> = HashSet::new();
-            let mut stack: Vec<(&V, usize, &str, bool)> = roots
-                .into_iter()
-                .rev()
-                .map(|t| {
-                    let tid = txt(t, "id");
-                    (
-                        t,
-                        0,
-                        txt(t, "day"),
-                        self.show_all_subtasks_tasks.contains(tid),
-                    )
-                })
-                .collect();
-            while let Some((cur, depth, eff_parent_day, show_all_branch)) = stack.pop() {
-                let cid = txt(cur, "id");
-                if !visited.insert(cid) {
-                    continue;
-                }
-                ordered_tasks.push((cur, depth.min(6)));
-                if is_expanded_for(cid) {
-                    if let Some(ch) = live_children_map.get(cid) {
-                        let effective_day = if txt(cur, "day").is_empty() {
-                            eff_parent_day
-                        } else {
-                            txt(cur, "day")
-                        };
-                        let branch_show_all =
-                            show_all_branch || self.show_all_subtasks_tasks.contains(cid);
-                        let mut hidden = 0usize;
-                        let mut push_list = Vec::new();
-                        for c in ch {
-                            let cday = txt(c, "day");
-                            let ok = !is_date_view
-                                || branch_show_all
-                                || effective_day.is_empty()
-                                || cday.is_empty()
-                                || cday == effective_day;
-                            if ok {
-                                push_list.push(*c);
+            let tasks = gpui::list(self.task_list.clone(), move |ix, _, app| {
+                entity.update(app, |h, cx| {
+                    let (index, depth, header) = layout.ordered[ix];
+                    let (is_flat_view, is_date_view, is_manual) =
+                        (layout.is_flat_view, layout.is_date_view, layout.is_manual);
+                    let t = &rows(&state, "tasks")[index];
+                    let mut list =
+                        column()
+                            .w_full()
+                            .gap(px(6.))
+                            .pb(if ix + 1 == layout.ordered.len() {
+                                px(84.)
                             } else {
-                                hidden += 1;
+                                px(6.)
+                            });
+                    let id = txt(t, "id").to_owned();
+                    let title_str = txt(t, "title").to_owned();
+                    let late = !txt(t, "day").is_empty()
+                        && txt(t, "day") < now.as_str()
+                        && t["done"] != true;
+                    if depth == 0 && h.view == "today" && h.search.is_empty() && header {
+                        list = list.child(
+                            div()
+                                .mt_2()
+                                .mb_0p5()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(if late { pal.danger } else { pal.ink }))
+                                .child(if late {
+                                    h.t(15).to_owned()
+                                } else {
+                                    h.t(3).to_owned()
+                                }),
+                        );
+                    }
+                    let done = t["done"] == true;
+                    let by = txt(t, "byName");
+                    let prio_col = theme::priority_color(&pal, t["priority"].as_i64().unwrap_or(4));
+                    let member_col = if done && !by.is_empty() {
+                        layout
+                            .member_colors
+                            .get(&(txt(t, "project").to_owned(), by.to_owned()))
+                            .copied()
+                    } else {
+                        None
+                    };
+                    let strike = if by.is_empty() {
+                        pal.muted
+                    } else {
+                        member_col.unwrap_or_else(|| {
+                            [0x9567b8, 0xbf603f, 0x33766a, 0x4177bc]
+                                [by.bytes().map(usize::from).sum::<usize>() % 4]
+                        })
+                    };
+
+                    let mut meta_items: Vec<Div> = Vec::new();
+                    if !txt(t, "day").is_empty() {
+                        meta_items.push(div().child(format!(
+                            "{}{}",
+                            txt(t, "day"),
+                            count(t, &now)
+                        )));
+                    }
+                    if !txt(t, "time").is_empty() {
+                        meta_items.push(div().child(txt(t, "time").to_owned()));
+                    }
+                    let c_at = txt(t, "completedAt");
+                    if done && !c_at.is_empty() {
+                        meta_items.push(div().child(format!(
+                            "✓ {}",
+                            c_at.chars().take(16).collect::<String>().replace('T', " ")
+                        )));
+                    }
+                    let c_cnt = t["completedCount"].as_u64().unwrap_or(0);
+                    if c_cnt > 0 {
+                        meta_items.push(div().child(format!("↻{c_cnt}")));
+                    }
+                    let proj_id = txt(t, "project");
+                    let b_inbox = bound(&h.state, "inbox");
+                    let b_date = bound(&h.state, "date");
+                    if proj_id != b_inbox && proj_id != b_date && proj_id != h.view {
+                        let (p_icon, p_name) = h.nav_parts(proj_id);
+                        if !p_name.trim().is_empty() {
+                            let mut pr = row().gap(px(4.));
+                            if let Some(ic) = p_icon {
+                                pr = pr.child(emoji_span(ic, 12.));
+                            }
+                            meta_items.push(pr.child(p_name));
+                        }
+                    }
+                    for tg in task_tags(t) {
+                        meta_items.push(div().child(format!("#{tg}")));
+                    }
+                    if !txt(t, "url").is_empty() {
+                        meta_items.push(emoji_span("🔗", 12.));
+                    }
+                    if !txt(t, "fileUrl").is_empty() {
+                        meta_items.push(emoji_span("📁", 12.));
+                    }
+                    if !rows(t, "images").is_empty() {
+                        meta_items.push(
+                            row()
+                                .gap(px(2.))
+                                .child(emoji_span("🖼️", 12.))
+                                .child(rows(t, "images").len().to_string()),
+                        );
+                    }
+                    if let Some(&(done_subs, total_subs)) = layout.child_counts.get(id.as_str()) {
+                        if total_subs > 0 {
+                            meta_items.push(div().child(format!("{done_subs}/{total_subs}")));
+                        }
+                    }
+                    if is_flat_view {
+                        let par_id = txt(t, "parent");
+                        if !par_id.is_empty() {
+                            if let Some(&index) = layout.title_by_id.get(par_id) {
+                                let par_title = txt(&rows(&state, "tasks")[index], "title");
+                                meta_items.push(div().child(format!("↳ {par_title}")));
                             }
                         }
-                        if hidden > 0 {
-                            hidden_sub_counts.insert(cid.to_owned(), hidden);
-                        }
-                        for c in push_list.into_iter().rev() {
-                            stack.push((c, depth + 1, effective_day, branch_show_all));
-                        }
                     }
-                }
-            }
-            let is_flat_view = !self.search.is_empty()
-                || matches!(
-                    self.view.as_str(),
-                    "today" | "tomorrow" | "next" | "recurring" | "completed" | "trash"
-                )
-                || self.view.starts_with("tag:");
+                    if !rows(t, "comments").is_empty() {
+                        meta_items.push(
+                            row()
+                                .gap(px(2.))
+                                .child(emoji_span("💬", 12.))
+                                .child(rows(t, "comments").len().to_string()),
+                        );
+                    }
 
-            let is_manual = sort_mode == "manual";
-            let total_ordered = ordered_tasks.len();
-            let render_limit = self.task_render_limit.max(200);
-            let mut member_colors: std::collections::HashMap<(&str, &str), u32> =
-                std::collections::HashMap::new();
-            for p in rows(&self.state, "projects") {
-                let pid = txt(p, "id");
-                if let Some(ms) = p["members"].as_array() {
-                    for m in ms {
-                        if let Some(c) = theme::parse_hex_color(txt(m, "color")) {
-                            member_colors.insert((pid, txt(m, "login")), c);
-                        }
-                    }
-                }
-            }
-            let mut group = None;
-            for (t, depth) in ordered_tasks.into_iter().take(render_limit) {
-                let id = txt(t, "id").to_owned();
-                let title_str = txt(t, "title").to_owned();
-                let late =
-                    !txt(t, "day").is_empty() && txt(t, "day") < now.as_str() && t["done"] != true;
-                if depth == 0
-                    && self.view == "today"
-                    && self.search.is_empty()
-                    && group != Some(late)
-                {
-                    list = list.child(
-                        div()
-                            .mt_2()
-                            .mb_0p5()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(if late { pal.danger } else { pal.ink }))
-                            .child(if late {
-                                self.t(15).to_owned()
-                            } else {
-                                self.t(3).to_owned()
-                            }),
-                    );
-                    group = Some(late);
-                }
-                let done = t["done"] == true;
-                let by = txt(t, "byName");
-                let prio_col = theme::priority_color(&pal, t["priority"].as_i64().unwrap_or(4));
-                let member_col = if done && !by.is_empty() {
-                    member_colors.get(&(txt(t, "project"), by)).copied()
-                } else {
-                    None
-                };
-                let strike = if by.is_empty() {
-                    pal.muted
-                } else {
-                    member_col.unwrap_or_else(|| {
-                        [0x9567b8, 0xbf603f, 0x33766a, 0x4177bc]
-                            [by.bytes().map(usize::from).sum::<usize>() % 4]
-                    })
-                };
+                    let target = format!("edit:{id}");
+                    let is_selected = h.selected_task_id.as_deref() == Some(id.as_str());
+                    let check_key = format!("check:{id}");
+                    let check_btn = div()
+                        .id(SharedString::from(check_key.clone()))
+                        .w(px(20.))
+                        .h(px(20.))
+                        .rounded(px(4.))
+                        .border_2()
+                        .border_color(rgb(if done { strike } else { prio_col }))
+                        .when(done, |d| d.bg(rgb(strike)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .when(done, |d| {
+                            d.child(icons::icon("icons/check.svg", 14., 0xffffff))
+                        })
+                        .on_click(cx.listener(move |h, _, w, cx| h.act(&check_key, w, cx)));
 
-                let mut meta_items: Vec<Div> = Vec::new();
-                if !txt(t, "day").is_empty() {
-                    meta_items.push(div().child(format!("{}{}", txt(t, "day"), count(t, &now))));
-                }
-                if !txt(t, "time").is_empty() {
-                    meta_items.push(div().child(txt(t, "time").to_owned()));
-                }
-                let c_at = txt(t, "completedAt");
-                if done && !c_at.is_empty() {
-                    meta_items.push(div().child(format!(
-                        "✓ {}",
-                        c_at.chars().take(16).collect::<String>().replace('T', " ")
-                    )));
-                }
-                let c_cnt = t["completedCount"].as_u64().unwrap_or(0);
-                if c_cnt > 0 {
-                    meta_items.push(div().child(format!("↻{c_cnt}")));
-                }
-                let proj_id = txt(t, "project");
-                let b_inbox = bound(&self.state, "inbox");
-                let b_date = bound(&self.state, "date");
-                if proj_id != b_inbox && proj_id != b_date && proj_id != self.view {
-                    let (p_icon, p_name) = self.nav_parts(proj_id);
-                    if !p_name.trim().is_empty() {
-                        let mut pr = row().gap(px(4.));
-                        if let Some(ic) = p_icon {
-                            pr = pr.child(emoji_span(ic, 12.));
-                        }
-                        meta_items.push(pr.child(p_name));
+                    let mut title_line = row().gap_2();
+                    if let Some(tc) = theme::parse_hex_color(txt(t, "color")) {
+                        title_line =
+                            title_line.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(tc)));
                     }
-                }
-                for tg in task_tags(t) {
-                    meta_items.push(div().child(format!("#{tg}")));
-                }
-                if !txt(t, "url").is_empty() {
-                    meta_items.push(emoji_span("🔗", 12.));
-                }
-                if !txt(t, "fileUrl").is_empty() {
-                    meta_items.push(emoji_span("📁", 12.));
-                }
-                if !rows(t, "images").is_empty() {
-                    meta_items.push(
-                        row()
-                            .gap(px(2.))
-                            .child(emoji_span("🖼️", 12.))
-                            .child(rows(t, "images").len().to_string()),
-                    );
-                }
-                if let Some(&(done_subs, total_subs)) = child_counts.get(id.as_str()) {
-                    if total_subs > 0 {
-                        meta_items.push(div().child(format!("{done_subs}/{total_subs}")));
-                    }
-                }
-                if is_flat_view {
-                    let par_id = txt(t, "parent");
-                    if !par_id.is_empty() {
-                        if let Some(&par_title) = title_by_id.get(par_id) {
-                            meta_items.push(div().child(format!("↳ {par_title}")));
-                        }
-                    }
-                }
-                if !rows(t, "comments").is_empty() {
-                    meta_items.push(
-                        row()
-                            .gap(px(2.))
-                            .child(emoji_span("💬", 12.))
-                            .child(rows(t, "comments").len().to_string()),
-                    );
-                }
-
-                let target = format!("edit:{id}");
-                let is_selected = self.selected_task_id.as_deref() == Some(id.as_str());
-                let check_key = format!("check:{id}");
-                let check_btn = div()
-                    .id(SharedString::from(check_key.clone()))
-                    .w(px(20.))
-                    .h(px(20.))
-                    .rounded(px(4.))
-                    .border_2()
-                    .border_color(rgb(if done { strike } else { prio_col }))
-                    .when(done, |d| d.bg(rgb(strike)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .when(done, |d| {
-                        d.child(icons::icon("icons/check.svg", 14., 0xffffff))
-                    })
-                    .on_click(cx.listener(move |h, _, w, cx| h.act(&check_key, w, cx)));
-
-                let mut title_line = row().gap_2();
-                if let Some(tc) = theme::parse_hex_color(txt(t, "color")) {
-                    title_line =
-                        title_line.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(tc)));
-                }
-                title_line = title_line.child(
-                    div()
-                        .text_size(px(15.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .when(done, |x| x.line_through().text_color(rgb(strike)))
-                        .child(title_str.clone()),
-                );
-                if done && !by.is_empty() {
                     title_line = title_line.child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(rgb(strike))
-                            .text_color(rgb(0xffffff))
-                            .text_size(px(10.))
-                            .child(initials(by)),
+                            .text_size(px(15.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(done, |x| x.line_through().text_color(rgb(strike)))
+                            .child(title_str.clone()),
                     );
-                }
-
-                let task_body = column()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .id(SharedString::from(target.clone()))
-                    .cursor_pointer()
-                    .child(title_line)
-                    .when(!meta_items.is_empty(), |col| {
-                        let mut meta_row = row()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .text_size(px(12.))
-                            .text_color(rgb(if late { pal.danger } else { pal.muted }));
-                        for (i, item) in meta_items.into_iter().enumerate() {
-                            if i > 0 {
-                                meta_row = meta_row.child("·");
-                            }
-                            meta_row = meta_row.child(item);
-                        }
-                        col.child(meta_row)
-                    })
-                    .on_click(cx.listener(move |h, _, w, cx| h.act(&target, w, cx)));
-
-                let card_id = format!("task-card:{id}");
-                let drag_id = id.clone();
-                let drop_id = id.clone();
-                let ghost_title = title_str.clone();
-                let mut card = row()
-                    .id(SharedString::from(card_id))
-                    .w_full()
-                    .when(depth > 0, |d| {
-                        d.ml(px(depth as f32 * 22.)).w_auto().border_l_2()
-                    })
-                    .px_3()
-                    .py_2p5()
-                    .gap_3()
-                    .rounded_xl()
-                    .bg(rgb(if is_selected {
-                        pal.active_bg
-                    } else {
-                        pal.card_bg
-                    }))
-                    .border_1()
-                    .border_color(rgb(if is_selected { pal.accent } else { pal.border }))
-                    .hover(move |s| {
-                        if is_selected {
-                            s
-                        } else {
-                            s.bg(rgb(pal.card_hover))
-                        }
-                    })
-                    .child(check_btn)
-                    .child(task_body);
-
-                if has_children_set.contains(&id) {
-                    let ck = format!("toggle_task_collapse:{id}");
-                    let is_exp = is_expanded_for(&id);
-                    if is_date_view && is_exp {
-                        let sk = format!("toggle_task_show_all_subs:{id}");
-                        let show_all_on = self.show_all_subtasks_tasks.contains(&id);
-                        let hidden_cnt = hidden_sub_counts.get(&id).copied().unwrap_or(0);
-                        if show_all_on && !txt(t, "day").is_empty() {
-                            card = card.child(self.btn(&sk, self.t(206).to_owned(), true, pal, cx));
-                        } else if hidden_cnt > 0 {
-                            card = card.child(self.btn(
-                                &sk,
-                                format!("{} (+{hidden_cnt})", self.t(205)),
-                                false,
-                                pal,
-                                cx,
-                            ));
-                        }
+                    if done && !by.is_empty() {
+                        title_line = title_line.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(rgb(strike))
+                                .text_color(rgb(0xffffff))
+                                .text_size(px(10.))
+                                .child(initials(by)),
+                        );
                     }
-                    card = card.child(
-                        div()
-                            .id(SharedString::from(ck.clone()))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .text_color(rgb(pal.muted))
-                            .child(if is_exp { "▾" } else { "▸" })
-                            .on_click(cx.listener(move |h, _, w, cx| h.act(&ck, w, cx))),
-                    );
-                }
 
-                if self.view == "trash" && self.search.is_empty() {
-                    let pk = format!("purge_task:{id}");
-                    card = card.child(
-                        div()
-                            .id(SharedString::from(pk.clone()))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(pal.danger))
-                            .child("×")
-                            .on_click(cx.listener(move |h, _, w, cx| h.act(&pk, w, cx))),
-                    );
-                }
-
-                if is_manual {
-                    let up_key = format!("move_task_up:{id}");
-                    let dn_key = format!("move_task_down:{id}");
-                    card = card
-                        .child(
-                            div()
-                                .id(SharedString::from(up_key.clone()))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgb(pal.muted))
-                                .child("↑")
-                                .on_click(cx.listener(move |h, _, w, cx| h.act(&up_key, w, cx))),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(dn_key.clone()))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgb(pal.muted))
-                                .child("↓")
-                                .on_click(cx.listener(move |h, _, w, cx| h.act(&dn_key, w, cx))),
-                        )
-                        .on_drag(
-                            DraggedTask {
-                                id: drag_id,
-                                title: ghost_title,
-                            },
-                            move |dragged, _, _, cx| {
-                                let t = dragged.title.clone();
-                                cx.new(|_| DragGhost {
-                                    title: t,
-                                    bg: pal.card_bg,
-                                    fg: pal.ink,
-                                    border: pal.accent,
-                                })
-                            },
-                        )
-                        .drag_over::<DraggedTask>(move |style, _, _, _| {
-                            style.border_t_2().border_color(rgb(pal.accent))
+                    let task_body = column()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .id(SharedString::from(target.clone()))
+                        .cursor_pointer()
+                        .child(title_line)
+                        .when(!meta_items.is_empty(), |col| {
+                            let mut meta_row = row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(rgb(if late { pal.danger } else { pal.muted }));
+                            for (i, item) in meta_items.into_iter().enumerate() {
+                                if i > 0 {
+                                    meta_row = meta_row.child("·");
+                                }
+                                meta_row = meta_row.child(item);
+                            }
+                            col.child(meta_row)
                         })
-                        .on_drop(cx.listener(move |h, dragged: &DraggedTask, _, cx| {
-                            h.reorder_task_to(&dragged.id, &drop_id, cx);
-                        }));
-                }
+                        .on_click(cx.listener(move |h, _, w, cx| h.act(&target, w, cx)));
 
-                list = list.child(card);
-            }
-            if total_ordered > render_limit {
-                let remaining = total_ordered - render_limit;
-                list = list.child(row().justify_center().py_2().child(self.btn(
-                    "show_more_tasks",
-                    format!("{} (+{remaining})", self.t(201)),
-                    false,
-                    pal,
-                    cx,
-                )));
-            }
+                    let card_id = format!("task-card:{id}");
+                    let drag_id = id.clone();
+                    let drop_id = id.clone();
+                    let ghost_title = title_str.clone();
+                    let mut card = row()
+                        .id(SharedString::from(card_id))
+                        .w_full()
+                        .when(depth > 0, |d| {
+                            d.ml(px(depth as f32 * 22.)).w_auto().border_l_2()
+                        })
+                        .px_3()
+                        .py_2p5()
+                        .gap_3()
+                        .rounded_xl()
+                        .bg(rgb(if is_selected {
+                            pal.active_bg
+                        } else {
+                            pal.card_bg
+                        }))
+                        .border_1()
+                        .border_color(rgb(if is_selected { pal.accent } else { pal.border }))
+                        .hover(move |s| {
+                            if is_selected {
+                                s
+                            } else {
+                                s.bg(rgb(pal.card_hover))
+                            }
+                        })
+                        .child(check_btn)
+                        .child(task_body);
+
+                    if layout.has_children_set.contains(&id) {
+                        let ck = format!("toggle_task_collapse:{id}");
+                        let is_exp = if is_date_view {
+                            h.expanded_date_tasks.contains(&id)
+                        } else {
+                            !h.collapsed_tasks.contains(&id)
+                        };
+                        if is_date_view && is_exp {
+                            let sk = format!("toggle_task_show_all_subs:{id}");
+                            let show_all_on = h.show_all_subtasks_tasks.contains(&id);
+                            let hidden_cnt =
+                                layout.hidden_sub_counts.get(&id).copied().unwrap_or(0);
+                            if show_all_on && !txt(t, "day").is_empty() {
+                                card = card.child(h.btn(&sk, h.t(206).to_owned(), true, pal, cx));
+                            } else if hidden_cnt > 0 {
+                                card = card.child(h.btn(
+                                    &sk,
+                                    format!("{} (+{hidden_cnt})", h.t(205)),
+                                    false,
+                                    pal,
+                                    cx,
+                                ));
+                            }
+                        }
+                        card = card.child(
+                            div()
+                                .id(SharedString::from(ck.clone()))
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .text_color(rgb(pal.muted))
+                                .child(if is_exp { "▾" } else { "▸" })
+                                .on_click(cx.listener(move |h, _, w, cx| h.act(&ck, w, cx))),
+                        );
+                    }
+
+                    if h.view == "trash" && h.search.is_empty() {
+                        let pk = format!("purge_task:{id}");
+                        card = card.child(
+                            div()
+                                .id(SharedString::from(pk.clone()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(pal.danger))
+                                .child("×")
+                                .on_click(cx.listener(move |h, _, w, cx| h.act(&pk, w, cx))),
+                        );
+                    }
+
+                    if is_manual {
+                        let up_key = format!("move_task_up:{id}");
+                        let dn_key = format!("move_task_down:{id}");
+                        card = card
+                            .child(
+                                div()
+                                    .id(SharedString::from(up_key.clone()))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child("↑")
+                                    .on_click(
+                                        cx.listener(move |h, _, w, cx| h.act(&up_key, w, cx)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(dn_key.clone()))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child("↓")
+                                    .on_click(
+                                        cx.listener(move |h, _, w, cx| h.act(&dn_key, w, cx)),
+                                    ),
+                            )
+                            .on_drag(
+                                DraggedTask {
+                                    id: drag_id,
+                                    title: ghost_title,
+                                },
+                                move |dragged, _, _, cx| {
+                                    let t = dragged.title.clone();
+                                    cx.new(|_| DragGhost {
+                                        title: t,
+                                        bg: pal.card_bg,
+                                        fg: pal.ink,
+                                        border: pal.accent,
+                                    })
+                                },
+                            )
+                            .drag_over::<DraggedTask>(move |style, _, _, _| {
+                                style.border_t_2().border_color(rgb(pal.accent))
+                            })
+                            .on_drop(cx.listener(move |h, dragged: &DraggedTask, _, cx| {
+                                h.reorder_task_to(&dragged.id, &drop_id, cx);
+                            }));
+                    }
+
+                    list.child(card).into_any_element()
+                })
+            })
+            .flex_1()
+            .w_full()
+            .min_h_0();
+            list = list.child(tasks);
             center = center.child(list);
 
             // Floating circular '+' FAB at bottom-right (1-to-1 with Android 56dp FAB)
@@ -6370,6 +6598,32 @@ impl Render for Hina {
 
 fn main() {
     let quick_add = std::env::args().any(|a| a == "--quick-add");
+    use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
+    let root = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}/.local/share", std::env::var("HOME").unwrap()));
+    let dir = std::path::Path::new(&root).join("hina");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("instance.lock"))
+        .unwrap();
+    let socket = dir.join("instance.sock");
+    if lock.try_lock().is_err() {
+        let _ = UnixDatagram::unbound().and_then(|s| s.send_to(&[quick_add as u8], socket));
+        return;
+    }
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixDatagram::bind(socket)
+        .and_then(|s| {
+            s.set_nonblocking(true)?;
+            Ok(s)
+        })
+        .ok();
     gpui_platform::application()
         .with_assets(icons::HinaAssets)
         .run(move |cx| {
@@ -6401,7 +6655,38 @@ fn main() {
                     ..Default::default()
                 },
                 move |win, cx| {
-                    let view = cx.new(|cx| Hina::new(quick_add, win, cx));
+                    let view = cx.new(|cx| {
+                        if let Some(socket) = listener {
+                            cx.spawn_in(win, async move |this: WeakEntity<Hina>, cx| {
+                                loop {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(300))
+                                        .await;
+                                    let mut request = [0];
+                                    if socket.recv(&mut request).is_ok()
+                                        && cx
+                                            .update(|win, app| {
+                                                win.activate_window();
+                                                let _ = this.update(app, |h, cx| {
+                                                    if request[0] == 1
+                                                        && h.screen == "list"
+                                                        && h.selected_task_id.is_none()
+                                                    {
+                                                        h.open_new_task(win, cx);
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                        Hina::new(quick_add, win, cx)
+                    });
                     cx.new(|cx| Root::new(view, win, cx))
                 },
             )

@@ -41,9 +41,24 @@ fn tzif_offset_for_local(zone: &str, due_local: NaiveDateTime) -> Option<i32> {
         return None;
     }
     use std::io::Read;
-    let file = std::fs::File::open(format!("/usr/share/zoneinfo/{zone}")).ok()?;
-    let mut data = Vec::new();
-    file.take(1_048_576).read_to_end(&mut data).ok()?;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Arc<Vec<u8>>>>> =
+        OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
+    let data = if let Some(hit) = cache.get(zone) {
+        hit.clone()
+    } else {
+        let file = std::fs::File::open(format!("/usr/share/zoneinfo/{zone}")).ok()?;
+        let mut buf = Vec::new();
+        file.take(1_048_576).read_to_end(&mut buf).ok()?;
+        let data = Arc::new(buf);
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(zone.to_owned(), data.clone());
+        data
+    };
+    drop(cache);
     if data.len() < 44 || &data[0..4] != b"TZif" {
         return None;
     }
@@ -212,17 +227,25 @@ pub fn events(state: &mut V, reply: &V, ru: bool) {
             ("edit", false) => "updated",
             _ => continue,
         };
-        let title = rows(state, "tasks")
-            .iter()
-            .find(|t| t["id"] == event["task"])
-            .map(|t| txt(t, "title"))
-            .unwrap_or("…");
+        let title = if action == "invite" {
+            rows(state, "projects")
+                .iter()
+                .find(|p| p["id"] == proj_id)
+                .map(|p| txt(p, "name"))
+                .unwrap_or("…")
+        } else {
+            rows(state, "tasks")
+                .iter()
+                .find(|t| t["id"] == event["task"])
+                .map(|t| txt(t, "title"))
+                .unwrap_or("…")
+        };
         notices.push(format!("{} {} «{}»", txt(event, "actor"), verb, title));
     }
     state["lastEvent"] = json!(latest);
     if !notices.is_empty() {
         std::thread::spawn(move || {
-            for text in notices.into_iter().take(5) {
+            for text in notices {
                 send(text)
             }
         });
@@ -285,7 +308,7 @@ pub fn reminders(state: &mut V) -> bool {
     }
     if !notices.is_empty() {
         std::thread::spawn(move || {
-            for text in notices.into_iter().take(5) {
+            for text in notices {
                 send(text)
             }
         });

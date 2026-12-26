@@ -13,3 +13,5 @@
 - `src/caldav.rs` performs one-time read-only CalDAV discovery and bulk VTODO import (no sync or stored credentials) with safe XML parsing, cross-list `RELATED-TO` subtask linking, and project-name reuse.
 - `src/photos.rs` validates, encrypts, stages (file & clipboard), uploads, and previews image attachments.
 - `src/vault.rs` encrypts and migrates local SQLite profile payloads; `src/notifications.rs` dispatches timezone-aware desktop reminders (fixed offset + Linux TZif lookup) and per-project member-filtered shared activity notifications (including restore/invite).
+- TaskLayout in src/main.rs caches ordering and tree indexes for a virtual GPUI list. The instance lock and local socket forward activation and quick add. The dev workflow optimizes the packaged application.
+- Session::sync in src/store.rs pages snapshots and events, isolates rejected edits and passes mutation IDs to reconcile. The worker prepares encrypted snapshots, and the UI checks the source before committing.

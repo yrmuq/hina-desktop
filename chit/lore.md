@@ -14,3 +14,4 @@
 
 - Keep rotating credentials and server proof keys in Secret Service. Use an independent per-installation key (`profiles.key`) for local encrypted SQLite payloads so local-only use works without a keyring.
 - Keep file uploads outside JSON batches. Authenticate staged bytes against both profile and image ID and persist upload mappings for safe retries.
+- Keep rejected edits and migration sources. Private recovery uses an owned, unshared destination. Confirm online trash and project changes before reflecting them locally.
