@@ -11,3 +11,6 @@
 | `HINA-DESK07` | External URL or local/SMB/NFS resource open failure |
 | `HINA-DESK08` | Autostart desktop entry write or removal failure |
 | `HINA-DESK09` | CalDAV discovery, authentication, or task import error |
+| `HINA-DESK10` | CalDAV requires HTTPS before sending credentials |
+| `HINA-DESK11` | Private import destinations or updated server capabilities unavailable |
+| `HINA-DESK12` | The current task no longer matches the action being undone |

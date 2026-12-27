@@ -37,6 +37,8 @@ pub struct RecurrenceRule {
     pub max_count: Option<u32>,
     #[serde(default)]
     pub completed_count: u32,
+    #[serde(default)]
+    pub consumed_count: Option<u32>,
 }
 
 fn default_mode() -> String {
@@ -140,6 +142,7 @@ pub fn extract_rule(task: &Value) -> Option<RecurrenceRule> {
             by_month: vec![],
             end_date: None,
             max_count: None,
+            consumed_count: None,
             completed_count: task["completedCount"].as_u64().unwrap_or(0) as u32,
         });
     }
@@ -393,59 +396,98 @@ pub fn missed(task: &Value, today: NaiveDate) -> Option<u32> {
     Some(count)
 }
 
-pub fn next_after_completion(task: &Value, today: NaiveDate) -> Option<NaiveDate> {
-    let rule = extract_rule(task)?;
-    let start = task["day"].as_str()?.parse::<NaiveDate>().ok()?;
+/// Return the next date and total slots consumed, including skipped dates.
+pub fn advance(
+    task: &Value,
+    completed: chrono::NaiveDateTime,
+) -> Result<Option<(NaiveDate, u32)>, ()> {
+    let today = completed.date();
+    let rule = extract_rule(task).ok_or(())?;
+    let start = task["day"]
+        .as_str()
+        .ok_or(())?
+        .parse::<NaiveDate>()
+        .map_err(|_| ())?;
     let anchor = task["anchorDay"]
         .as_u64()
         .unwrap_or(start.day() as u64)
         .clamp(1, 31) as u32;
-    let new_completed = rule.completed_count.saturating_add(1);
-    if let Some(max) = rule.max_count {
-        if new_completed >= max {
-            return None;
-        }
+    let consumed = rule
+        .consumed_count
+        .unwrap_or(rule.completed_count)
+        .max(rule.completed_count);
+    let remaining = rule.max_count.map(|n| n.saturating_sub(consumed));
+    if remaining.is_some_and(|n| n <= 1) {
+        return Ok(None);
     }
-    let candidate = if rule.mode == "after_completion" {
-        step_scheduled(today, today.day(), &rule)?
+    let (candidate, slots) = if rule.mode == "after_completion" {
+        (step_scheduled(today, today.day(), &rule).ok_or(())?, 1)
     } else {
-        let cutoff = today.max(start);
-        if rule.freq == "daily" {
-            let step = rule.interval.max(1) as i64;
-            let k = ((cutoff - start).num_days() / step + 1).max(1);
-            start.checked_add_days(Days::new((k * step) as u64))?
-        } else if rule.freq == "weekly" && rule.by_weekday.is_empty() {
-            let step = rule.interval.max(1) as i64 * 7;
-            let k = ((cutoff - start).num_days() / step + 1).max(1);
-            start.checked_add_days(Days::new((k * step) as u64))?
+        // A future slot later today survives backlog completion. Always consume the selected slot.
+        let later_today = task["time"]
+            .as_str()
+            .and_then(|t| chrono::NaiveTime::parse_from_str(t, "%H:%M").ok())
+            .is_some_and(|t| t > completed.time());
+        let cutoff = if later_today && today > start {
+            today.pred_opt().ok_or(())?
+        } else {
+            today.max(start)
+        };
+        if rule.freq == "daily" || (rule.freq == "weekly" && rule.by_weekday.is_empty()) {
+            let days = i64::from(rule.interval) * if rule.freq == "daily" { 1 } else { 7 };
+            let n = (cutoff - start).num_days() / days + 1;
+            (
+                start
+                    .checked_add_days(Days::new((n * days) as u64))
+                    .ok_or(())?,
+                n as u32,
+            )
         } else {
             let mut cur = start;
-            let mut guard = 0u32;
+            let mut n = 0u32;
             while cur <= cutoff {
-                guard += 1;
-                if guard > 20_000 {
-                    return None;
+                n += 1;
+                if remaining.is_some_and(|limit| n >= limit) {
+                    return Ok(None);
                 }
-                cur = step_scheduled(cur, anchor, &rule)?;
+                if n > 20_000 {
+                    return Err(());
+                }
+                cur = step_scheduled(cur, anchor, &rule).ok_or(())?;
             }
-            cur
+            (cur, n)
         }
     };
+    if remaining.is_some_and(|n| slots >= n) {
+        return Ok(None);
+    }
     if let Some(end) = rule
         .end_date
         .as_deref()
         .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
     {
         if candidate > end {
-            return None;
+            return Ok(None);
         }
     }
-    Some(candidate)
+    Ok(Some((candidate, consumed.saturating_add(slots))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scheduled_slots_preserve_later_today_and_exhaust_the_limit() {
+        let task = serde_json::json!({"day":"2026-12-19","time":"10:00","daily":true,
+            "recurrence":{"freq":"daily","maxCount":3}});
+        let day = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        assert_eq!(
+            advance(&task, day.and_hms_opt(9, 0, 0).unwrap()),
+            Ok(Some((day, 2)))
+        );
+        assert_eq!(advance(&task, day.and_hms_opt(10, 0, 0).unwrap()), Ok(None));
+    }
+
     #[test]
     fn matches_golden_fixtures() {
         let raw = include_str!("../docs/examples.json");
@@ -456,7 +498,9 @@ mod tests {
             let exp_next = case["next"].as_str().map(str::to_owned);
             assert_eq!(missed(&case["task"], today), Some(exp_missed));
             assert_eq!(
-                next_after_completion(&case["task"], today).map(|d| d.to_string()),
+                advance(&case["task"], today.and_hms_opt(23, 59, 59).unwrap())
+                    .unwrap()
+                    .map(|(d, _)| d.to_string()),
                 exp_next
             );
         }

@@ -22,8 +22,14 @@ if [[ -n "$fonts_dir" && -d "$fonts_dir" ]]; then
         fi
     done
 fi
-cp hina.desktop "$appdir"
-install -m644 hina-square.png "$appdir/hina.png"
+if [[ "${HINA_CHANNEL:-dev}" = stable ]]; then
+    cp hina.desktop "$appdir"
+    install -m644 hina-square.png "$appdir/hina.png"
+else
+    sed -e 's/^Name=Hina$/Name=Hina dev/' -e 's/^Icon=hina$/Icon=hina-dev/' -e 's/^Exec=hina-desktop$/Exec=hina-desktop-dev/' hina.desktop > "$appdir/io.github.yrmuq.hina.dev.desktop"
+    install -m644 hina-square.png "$appdir/hina-dev.png"
+    ln -s hina-desktop "$appdir/usr/bin/hina-desktop-dev"
+fi
 install -m644 hina-square.png "$appdir/usr/share/hina/icons/hina-square.png"
 install -m644 hina-round.png "$appdir/usr/share/hina/icons/hina-round.png"
 chmod -R a+rX "$appdir"

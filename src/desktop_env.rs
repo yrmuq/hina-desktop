@@ -1,3 +1,4 @@
+use crate::{APP_ID, APP_NAME};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,11 +13,7 @@ fn autostart_path() -> Option<PathBuf> {
                 .ok()
                 .map(|h| PathBuf::from(h).join(".config"))
         })?;
-    Some(
-        config
-            .join("autostart")
-            .join("io.github.yrmuq.hina.desktop"),
-    )
+    Some(config.join("autostart").join(format!("{APP_ID}.desktop")))
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -58,7 +55,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         safe_exec
     };
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Hina\nExec={quoted_exec}\nIcon=io.github.yrmuq.hina\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName={APP_NAME}\nExec={quoted_exec}\nIcon={APP_ID}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     );
     fs::write(&path, entry).map_err(|_| "HINA-DESK08 Cannot write autostart entry".to_owned())
 }
@@ -108,7 +105,7 @@ pub fn install_user_icon(bytes: &[u8]) {
         });
     if let Some(dir) = data_home.map(|d| d.join("icons/hicolor/256x256/apps")) {
         if fs::create_dir_all(&dir).is_ok() {
-            let _ = fs::write(dir.join("io.github.yrmuq.hina.png"), bytes);
+            let _ = fs::write(dir.join(format!("{APP_ID}.png")), bytes);
         }
     }
 }

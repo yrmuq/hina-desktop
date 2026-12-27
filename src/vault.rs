@@ -1,6 +1,6 @@
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInOut, Payload},
 };
 use rusqlite::{Connection, params};
 use std::fs::{self, OpenOptions};
@@ -65,6 +65,21 @@ impl Vault {
         }
         vault
     }
+    pub fn encrypt_profile(&self, profile: &serde_json::Value) -> Vec<u8> {
+        let nonce = random::<12>();
+        let mut bytes = nonce.to_vec();
+        serde_json::to_writer(&mut bytes, profile).expect("Cannot serialize Hina profile");
+        let tag = self
+            .0
+            .encrypt_inout_detached(
+                &Nonce::from(nonce),
+                crate::store::txt(profile, "id").as_bytes(),
+                (&mut bytes[12..]).into(),
+            )
+            .unwrap();
+        bytes.extend_from_slice(&tag);
+        bytes
+    }
     pub fn encrypt(&self, id: &str, data: &[u8]) -> Vec<u8> {
         let nonce = random::<12>();
         let mut bytes = nonce.to_vec();
@@ -110,6 +125,13 @@ mod tests {
         assert!(!blob.windows(9).any(|s| s == b"sensitive"));
         assert_eq!(vault.decrypt("a", &blob).unwrap(), b"sensitive");
         assert!(vault.decrypt("b", &blob).is_none());
+        let profile = serde_json::json!({"id":"a","tasks":[{"title":"Встреча"}]});
+        let saved = vault.encrypt_profile(&profile);
+        assert_eq!(
+            vault.decrypt("a", &saved).unwrap(),
+            serde_json::to_vec(&profile).unwrap()
+        );
+        assert!(vault.decrypt("b", &saved).is_none());
         blob[15] ^= 1;
         assert!(vault.decrypt("a", &blob).is_none());
         fs::remove_dir_all(path).unwrap();

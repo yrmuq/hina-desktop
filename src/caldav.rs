@@ -1,5 +1,5 @@
 use crate::ics;
-use crate::store::{bound, rows, txt, uid};
+use crate::store::{import_targets, private_project, private_tasks, rows, txt, uid};
 use serde_json::{Value as V, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -73,7 +73,10 @@ fn basic_auth(user: &str, pass: &str) -> String {
 }
 
 fn same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme()
+    a.scheme() == "https"
+        && b.scheme() == "https"
+        && b.username().is_empty()
+        && b.password().is_none()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
 }
@@ -447,6 +450,9 @@ fn dav_request(
 ) -> Result<(u16, String, Url), String> {
     let mut current = target.clone();
     for _ in 0..=MAX_REDIRECTS {
+        if !same_origin(target, &current) {
+            return Err("HINA-DESK10 HTTPS required for CalDAV".into());
+        }
         let m = http::Method::from_bytes(method.as_bytes())
             .map_err(|_| "HINA-DESK09 Invalid HTTP method")?;
         let mut builder = http::Request::builder()
@@ -497,8 +503,8 @@ fn validate_server_url(raw: &str) -> Result<Url, String> {
         return Err("HINA-DESK09 Enter a CalDAV server URL".into());
     }
     let parsed = Url::parse(trimmed).map_err(|_| "HINA-DESK09 Invalid CalDAV URL")?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return Err("HINA-DESK09 URL must start with https:// or http://".into());
+    if parsed.scheme() != "https" {
+        return Err("HINA-DESK10 HTTPS required for CalDAV".into());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("HINA-DESK09 Do not embed credentials in URL".into());
@@ -837,8 +843,7 @@ where
 }
 
 pub fn count_duplicates(state: &V, preview: &V) -> usize {
-    let existing: HashSet<String> = rows(state, "tasks")
-        .iter()
+    let existing: HashSet<String> = private_tasks(state)
         .map(|t| txt(t, "icsUid").to_owned())
         .filter(|s| !s.is_empty())
         .collect();
@@ -867,8 +872,10 @@ pub fn count_duplicates(state: &V, preview: &V) -> usize {
 
 /// Import grouped CalDAV lists, reusing matching root project names and skipping duplicate `icsUid`s.
 pub fn include_grouped(state: &mut V, preview: &V) -> (usize, usize) {
-    let mut uid_to_id: HashMap<String, String> = rows(state, "tasks")
-        .iter()
+    let Some((inbox, date)) = import_targets(state) else {
+        return (0, 0);
+    };
+    let mut uid_to_id: HashMap<String, String> = private_tasks(state)
         .filter_map(|t| {
             let u = txt(t, "icsUid");
             if u.is_empty() {
@@ -879,13 +886,12 @@ pub fn include_grouped(state: &mut V, preview: &V) -> (usize, usize) {
         })
         .collect();
     let mut id_remap: HashMap<String, String> = HashMap::new();
-    let mut id_to_proj: HashMap<String, String> = rows(state, "tasks")
-        .iter()
+    let mut id_to_proj: HashMap<String, String> = private_tasks(state)
         .map(|t| (txt(t, "id").to_owned(), txt(t, "project").to_owned()))
         .collect();
     let mut name_to_project: HashMap<String, String> = HashMap::new();
     for p in rows(state, "projects") {
-        if p["deleted"] == true || !txt(p, "parent").is_empty() {
+        if !private_project(state, p) || !txt(p, "parent").is_empty() {
             continue;
         }
         let nm = txt(p, "name").trim().to_lowercase();
@@ -914,13 +920,13 @@ pub fn include_grouped(state: &mut V, preview: &V) -> (usize, usize) {
             || norm_name == "входящие"
             || norm_name == "date"
         {
-            bound(state, "inbox")
+            inbox.clone()
         } else if let Some(pid) = name_to_project.get(&norm_name) {
             pid.clone()
         } else {
             let pid = uid();
             let color = normalize_color(txt(list, "color"));
-            let proj = json!({
+            let mut proj = json!({
                 "id": pid,
                 "name": raw_name.chars().take(200).collect::<String>(),
                 "icon": "",
@@ -930,6 +936,8 @@ pub fn include_grouped(state: &mut V, preview: &V) -> (usize, usize) {
             name_to_project.insert(norm_name, pid.clone());
             if online {
                 create_queue.push(proj.clone());
+                proj["owner"] = json!(txt(state, "id").rsplit('|').next());
+                proj["shared"] = json!(false);
             }
             new_projects.push(proj);
             added_projects += 1;
@@ -959,15 +967,15 @@ pub fn include_grouped(state: &mut V, preview: &V) -> (usize, usize) {
                     }
                     target_project.clone()
                 }
-            } else if target_project == bound(state, "inbox") && !txt(item, "day").is_empty() {
-                bound(state, "date")
+            } else if target_project == inbox && !txt(item, "day").is_empty() {
+                date.clone()
             } else {
                 target_project.clone()
             };
             b["project"] = json!(eff_proj);
             id_to_proj.insert(orig_id, eff_proj);
             if online {
-                pending_queue.push(json!({"mutation": uid(), "body": b}));
+                pending_queue.push(json!({"mutation": uid(), "body": b, "privateOnly":true}));
             }
             new_tasks.push(b);
             added_tasks += 1;
@@ -1041,7 +1049,60 @@ mod tests {
         assert!(reject_unsafe_xml("<!DOCTYPE foo [<!ENTITY x 'y'>]>").is_err());
         assert!(validate_server_url("https://user:pass@example.com/dav.php/").is_err());
         assert!(validate_server_url("ftp://example.com").is_err());
+        assert!(validate_server_url("http://example.com").is_err());
+        let base = Url::parse("https://example.com").unwrap();
+        assert!(!same_origin(
+            &base,
+            &Url::parse("http://example.com").unwrap()
+        ));
+        assert!(!same_origin(
+            &base,
+            &Url::parse("https://user@example.com").unwrap()
+        ));
         assert!(validate_server_url("https://baikal.example.org/dav.php/").is_ok());
+    }
+
+    #[test]
+    fn private_import_avoids_shared_names_bindings_and_parent_matches() {
+        let mut state = crate::store::empty();
+        state["id"] = json!("srv|u");
+        state["projects"] = json!([
+            {"id":"i","name":"inbox","owner":"u","shared":false},
+            {"id":"d","name":"date","owner":"u","shared":false},
+            {"id":"s","name":"Work","owner":"u","shared":true}
+        ]);
+        state["preferences"] = json!({"inboxProject":"s","dateProject":"s"});
+        state["tasks"] = json!([{"id":"s-task","project":"s","icsUid":"uid"}]);
+        let preview = json!({"lists":[
+            {"name":"Work","tasks":[{"id":"p","icsUid":"uid"},{"id":"c","parent":"p","icsUid":"child"}]},
+            {"name":"Inbox","tasks":[{"id":"a","day":"2026-12-21"},{"id":"b"}]}
+        ]});
+        let unchanged = state.clone();
+        assert_eq!(include_grouped(&mut state, &preview), (0, 0));
+        assert_eq!(state, unchanged);
+        state["supportsPrivateOnly"] = json!(true);
+        assert_eq!(include_grouped(&mut state, &preview), (1, 4));
+        let commands = rows(&state, "pending");
+        assert!(
+            commands
+                .iter()
+                .all(|c| c["privateOnly"] == true && c["body"]["project"] != "s")
+        );
+        assert_eq!(
+            commands[0]["body"]["project"],
+            commands[1]["body"]["project"]
+        );
+        assert_eq!(commands[1]["body"]["parent"], "p");
+        assert_eq!(commands[2]["body"]["project"], "d");
+        assert_eq!(commands[3]["body"]["project"], "i");
+        assert_eq!(count_duplicates(&state, &preview), 2);
+        crate::ics::include(
+            &mut state,
+            &json!({"tasks":[{"id":"ics","parent":"s-task"}]}),
+        );
+        assert_eq!(state["pending"][4]["body"]["project"], "i");
+        assert!(state["pending"][4]["body"].get("parent").is_none());
+        assert_eq!(state["pending"][4]["privateOnly"], true);
     }
 
     #[test]

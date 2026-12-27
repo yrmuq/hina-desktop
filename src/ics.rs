@@ -1,4 +1,4 @@
-use crate::store::{bound, rows, txt, uid};
+use crate::store::{import_targets, private_tasks, rows, txt, uid};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde_json::{Value as V, json};
 use std::collections::{HashMap, HashSet};
@@ -1082,8 +1082,10 @@ pub fn parse(s: &str) -> Result<V, String> {
 }
 
 pub fn include(state: &mut V, preview: &V) {
-    let mut uid_to_id: HashMap<String, String> = rows(state, "tasks")
-        .iter()
+    let Some((inbox, date)) = import_targets(state) else {
+        return;
+    };
+    let mut uid_to_id: HashMap<String, String> = private_tasks(state)
         .filter_map(|t| {
             let u = txt(t, "icsUid");
             if u.is_empty() {
@@ -1094,8 +1096,7 @@ pub fn include(state: &mut V, preview: &V) {
         })
         .collect();
     let mut id_remap: HashMap<String, String> = HashMap::new();
-    let mut id_to_proj: HashMap<String, String> = rows(state, "tasks")
-        .iter()
+    let mut id_to_proj: HashMap<String, String> = private_tasks(state)
         .map(|t| (txt(t, "id").to_owned(), txt(t, "project").to_owned()))
         .collect();
     let mut tasks = Vec::new();
@@ -1112,32 +1113,19 @@ pub fn include(state: &mut V, preview: &V) {
         let mut b = item.clone();
         let raw_par = txt(&b, "parent").to_owned();
         let eff_par = id_remap.get(&raw_par).cloned().unwrap_or(raw_par);
-        let target_proj = if !eff_par.is_empty() {
-            if let Some(pp) = id_to_proj.get(&eff_par) {
-                b["parent"] = json!(eff_par);
-                pp.clone()
-            } else {
-                if let Some(o) = b.as_object_mut() {
-                    o.remove("parent");
-                }
-                bound(
-                    state,
-                    if txt(item, "day").is_empty() {
-                        "inbox"
-                    } else {
-                        "date"
-                    },
-                )
-            }
+        let target_proj = if let Some(pp) = id_to_proj.get(&eff_par).filter(|_| !eff_par.is_empty())
+        {
+            b["parent"] = json!(eff_par);
+            pp.clone()
         } else {
-            bound(
-                state,
-                if txt(item, "day").is_empty() {
-                    "inbox"
-                } else {
-                    "date"
-                },
-            )
+            if let Some(o) = b.as_object_mut() {
+                o.remove("parent");
+            }
+            if txt(item, "day").is_empty() {
+                inbox.clone()
+            } else {
+                date.clone()
+            }
         };
         b["project"] = json!(target_proj);
         id_to_proj.insert(orig_id, target_proj);
@@ -1145,7 +1133,7 @@ pub fn include(state: &mut V, preview: &V) {
             state["pending"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"mutation": uid(), "body": b}))
+                .push(json!({"mutation": uid(), "body": b, "privateOnly":true}))
         }
         tasks.push(b)
     }

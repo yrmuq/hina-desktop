@@ -44,6 +44,13 @@ fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
     r.limits(limits);
     r.decode().map_err(|_| invalid())
 }
+fn upload_error(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+        _ => "Offline".to_owned(),
+    }
+}
+
 fn agent(s: &Session) -> Result<ureq::Agent> {
     if !url::Url::parse(&s.host).is_ok_and(|u| {
         u.scheme() == "https"
@@ -152,7 +159,7 @@ impl Photos {
                         ))
                         .header("authorization", format!("Bearer {}", s.access_token()))
                         .send(&bytes[..])
-                        .map_err(|_| "Offline".to_owned())?;
+                        .map_err(upload_error)?;
                     if !r.status().is_success() {
                         return Err(format!("HTTP {}", r.status().as_u16()));
                     }
@@ -212,6 +219,16 @@ impl Photos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upload_rejections_are_not_network_errors() {
+        for status in [400, 401, 403, 413, 429, 503] {
+            assert_eq!(
+                upload_error(ureq::Error::StatusCode(status)),
+                format!("HTTP {status}")
+            );
+        }
+    }
+
     #[test]
     fn encrypted_offline_picture() {
         let folder = std::env::temp_dir().join(uid());

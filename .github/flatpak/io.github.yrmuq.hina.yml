@@ -22,7 +22,7 @@ modules:
   - name: hina-desktop
     buildsystem: simple
     build-commands:
-      - cargo build --release --offline --locked
+      - cargo build --release --offline --locked --features stable
       - install -Dm755 target/release/hina-desktop /app/bin/hina-desktop
       - install -Dm644 packaging/hina.desktop /app/share/applications/io.github.yrmuq.hina.desktop
       - install -Dm644 packaging/hina.svg /app/share/icons/hicolor/scalable/apps/io.github.yrmuq.hina.svg

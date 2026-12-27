@@ -34,71 +34,53 @@ pub struct Palette {
     pub p4: u32,
 }
 
-// 1-to-1 with Android MaterialTheme lightColorScheme (#5947ba, #f6f6fb, #ffffff)
 pub const LIGHT: Palette = Palette {
-    sidebar_bg: 0xffffff,
-    main_bg: 0xf6f6fb,
-    detail_bg: 0xffffff,
+    sidebar_bg: 0xf2f2f2,
+    main_bg: 0xfafafa,
+    detail_bg: 0xfafafa,
     card_bg: 0xffffff,
-    card_hover: 0xefeef7,
-    active_bg: 0xeae6fa,
-    border: 0xe6e6f0,
-    ink: 0x1c1b29,
-    muted: 0x74768c,
-    accent: 0x5947ba,
+    card_hover: 0xe8e8e8,
+    active_bg: 0xd9e7f6,
+    border: 0xdddddd,
+    ink: 0x303030,
+    muted: 0x696969,
+    accent: 0x2779d7,
     danger: 0xc23842,
     p1: 0xd9383a,
     p2: 0xec9031,
     p3: 0x3973ba,
-    p4: 0x8f92a6,
+    p4: 0xbcbcbc,
 };
 
-// 1-to-1 with Android MaterialTheme darkColorScheme (#9585ff, #161822, #1f2230)
 pub const DARK: Palette = Palette {
-    sidebar_bg: 0x1f2230,
-    main_bg: 0x161822,
-    detail_bg: 0x1f2230,
-    card_bg: 0x1f2230,
-    card_hover: 0x292d40,
-    active_bg: 0x2e2c4a,
-    border: 0x2c3044,
-    ink: 0xeceef8,
-    muted: 0x969cb5,
-    accent: 0x9585ff,
+    sidebar_bg: 0x1e1e1e,
+    main_bg: 0x101010,
+    detail_bg: 0x151515,
+    card_bg: 0x272727,
+    card_hover: 0x333333,
+    active_bg: 0x20354d,
+    border: 0x393939,
+    ink: 0xeeeeee,
+    muted: 0xb5b5b5,
+    accent: 0x58a1f4,
     danger: 0xe56b73,
     p1: 0xf05d60,
     p2: 0xf2a34c,
     p3: 0x5b97e8,
-    p4: 0x7c829c,
+    p4: 0x747474,
 };
 
-pub fn detect_system_dark() -> bool {
-    if let Ok(theme) = std::env::var("GTK_THEME") {
-        if theme.to_ascii_lowercase().contains("dark") {
-            return true;
-        }
-    }
-    if let Ok(out) = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-        .output()
-    {
-        if String::from_utf8_lossy(&out.stdout).contains("prefer-dark") {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn is_dark(pref: ThemePref) -> bool {
+pub fn is_dark(pref: ThemePref, appearance: gpui::WindowAppearance) -> bool {
     match pref {
         ThemePref::Light => false,
         ThemePref::Dark => true,
-        ThemePref::Auto => detect_system_dark(),
+        ThemePref::Auto => {
+            matches!(
+                appearance,
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            ) || std::env::var("GTK_THEME").is_ok_and(|t| t.to_ascii_lowercase().contains("dark"))
+        }
     }
-}
-
-pub fn palette(pref: ThemePref) -> Palette {
-    if is_dark(pref) { DARK } else { LIGHT }
 }
 
 pub fn priority_color(p: &Palette, level: i64) -> u32 {

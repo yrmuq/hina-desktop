@@ -1,5 +1,5 @@
 use crate::store::{rows, txt};
-use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone};
+use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeZone};
 use serde_json::{Value as V, json};
 
 fn parse_fixed_offset(zone: &str) -> Option<FixedOffset> {
@@ -24,13 +24,13 @@ fn parse_fixed_offset(zone: &str) -> Option<FixedOffset> {
     };
     let h: i32 = hh.parse().ok()?;
     let m: i32 = mm.parse().ok()?;
-    if h > 18 || m >= 60 {
+    if !(0..=18).contains(&h) || !(0..60).contains(&m) {
         return None;
     }
     FixedOffset::east_opt(sign * (h * 3600 + m * 60))
 }
 
-fn tzif_offset_for_local(zone: &str, due_local: NaiveDateTime) -> Option<i32> {
+fn zone_offset(zone: &str, stamp: i64, wall_time: bool) -> Option<(i32, i64)> {
     if zone.is_empty()
         || zone.starts_with('/')
         || zone.contains("..")
@@ -116,49 +116,66 @@ fn tzif_offset_for_local(zone: &str, due_local: NaiveDateTime) -> Option<i32> {
             Some(i32::from_be_bytes(b) as i64)
         }
     };
-    let local_naive_utc = due_local.and_utc().timestamp();
-    let mut chosen_type = 0usize;
-    for i in 0..time_cnt {
-        let tr_utc = read_trans(i)?;
-        let ti = *data.get(trans_types_end + i)? as usize;
-        let prev_off = read_tt_off(chosen_type)? as i64;
-        if tr_utc + prev_off <= local_naive_utc {
-            if ti < type_cnt {
-                chosen_type = ti;
-            }
+    // Transition type indices follow the transition times, before the offset records.
+    let offset_after = |count: usize| {
+        let kind = if count == 0 {
+            0
         } else {
-            break;
+            *data.get(trans_times_end + count - 1)? as usize
+        };
+        read_tt_off(kind)
+    };
+    let (mut lo, mut hi) = (0, time_cnt);
+    while lo < hi {
+        let i = (lo + hi) / 2;
+        let before = if wall_time {
+            i64::from(offset_after(i)?)
+        } else {
+            0
+        };
+        if read_trans(i)?.checked_add(before)? <= stamp {
+            lo = i + 1;
+        } else {
+            hi = i;
         }
     }
-    read_tt_off(chosen_type)
+    let offset = offset_after(lo)?;
+    // Clamp a nonexistent local time to the first instant after the gap.
+    let adjusted = if wall_time && lo > 0 {
+        stamp.max(read_trans(lo - 1)?.checked_add(i64::from(offset))?)
+    } else {
+        stamp
+    };
+    Some((offset, adjusted))
 }
 
-fn resolve_due_timestamp(due: NaiveDateTime, zone: &str) -> Option<i64> {
+pub fn task_clock(zone: &str, now: DateTime<Local>) -> DateTime<FixedOffset> {
     let z = zone.trim();
-    if z.is_empty() {
-        return Local
-            .from_local_datetime(&due)
-            .earliest()
-            .map(|d| d.timestamp());
-    }
+    let offset = parse_fixed_offset(z).or_else(|| {
+        zone_offset(z, now.timestamp(), false).and_then(|(o, _)| FixedOffset::east_opt(o))
+    });
+    now.with_timezone(&offset.unwrap_or(*now.offset()))
+}
+
+pub fn resolve_due_timestamp(due: NaiveDateTime, zone: &str) -> Option<i64> {
+    let z = zone.trim();
     if let Some(off) = parse_fixed_offset(z) {
         return off
             .from_local_datetime(&due)
             .earliest()
             .map(|d| d.timestamp());
     }
-    if let Some(secs) = tzif_offset_for_local(z, due) {
-        if let Some(off) = FixedOffset::east_opt(secs) {
-            return off
-                .from_local_datetime(&due)
-                .earliest()
-                .map(|d| d.timestamp());
-        }
+    if let Some((secs, stamp)) = zone_offset(z, due.and_utc().timestamp(), true) {
+        return stamp.checked_sub(i64::from(secs));
     }
-    Local
-        .from_local_datetime(&due)
-        .earliest()
-        .map(|d| d.timestamp())
+    let mut at = due;
+    for _ in 0..=1440 {
+        if let Some(dt) = Local.from_local_datetime(&at).earliest() {
+            return Some(dt.timestamp());
+        }
+        at = at.checked_add_signed(chrono::Duration::minutes(1))?;
+    }
+    None
 }
 
 fn send(body: String) {
@@ -172,7 +189,12 @@ fn send(body: String) {
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     let _ = std::process::Command::new("/usr/bin/notify-send")
-        .args(["--app-name=Hina", "--", "Hina", &safe])
+        .args([
+            &format!("--app-name={}", crate::APP_NAME),
+            "--",
+            crate::APP_NAME,
+            &safe,
+        ])
         .status();
 }
 
@@ -321,6 +343,20 @@ pub fn reminders(state: &mut V) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_iana_time_and_daylight_transitions() {
+        let check = |wall: &str, utc: &str| {
+            let time = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap();
+            assert_eq!(
+                resolve_due_timestamp(time(wall), "Europe/Berlin"),
+                Some(time(utc).and_utc().timestamp())
+            );
+        };
+        check("2026-03-29T02:35", "2026-03-29T01:00");
+        check("2026-10-25T02:35", "2026-10-25T00:35");
+        check("2026-06-15T12:00", "2026-06-15T10:00");
+    }
 
     #[test]
     fn resolves_utc_and_fixed_offset_zones() {

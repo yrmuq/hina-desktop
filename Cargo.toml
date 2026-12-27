@@ -3,6 +3,9 @@ name = "hina-desktop"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0"
+[features]
+stable = []
+
 [dependencies]
 aes-gcm="0.11"
 emojis="0.9"

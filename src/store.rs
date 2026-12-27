@@ -1,3 +1,4 @@
+mod edits;
 use crate::{links::PathMapping, repeats, vault::Vault};
 use chrono::{Datelike, Days, Local, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -217,31 +218,54 @@ pub fn child_tasks<'a>(s: &'a V, parent_id: &str) -> Vec<&'a V> {
     out
 }
 
-#[allow(dead_code)]
-pub fn descendant_ids(s: &V, root_id: &str) -> Vec<String> {
+fn descendant_indexes(
+    tasks: &[V],
+    root_id: &str,
+    project: Option<&str>,
+    live_only: bool,
+) -> Vec<usize> {
+    let mut children = std::collections::HashMap::<&str, Vec<usize>>::new();
+    for (i, t) in tasks.iter().enumerate() {
+        let parent = txt(t, "parent");
+        if !parent.is_empty()
+            && project.is_none_or(|p| t["project"] == p)
+            && (!live_only || t["deleted"] != true)
+        {
+            children.entry(parent).or_default().push(i);
+        }
+    }
+    let mut seen = std::collections::HashSet::from([root_id]);
+    let mut stack = vec![root_id];
     let mut out = Vec::new();
-    let mut stack = vec![root_id.to_owned()];
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(root_id.to_owned());
-    while let Some(cur) = stack.pop() {
-        for t in rows(s, "tasks") {
-            if txt(t, "parent") == cur {
-                let cid = txt(t, "id").to_owned();
-                if seen.insert(cid.clone()) {
-                    out.push(cid.clone());
-                    stack.push(cid);
-                }
+    while let Some(parent) = stack.pop() {
+        for &i in children.get(parent).into_iter().flatten() {
+            let id = txt(&tasks[i], "id");
+            if seen.insert(id) {
+                out.push(i);
+                stack.push(id);
             }
         }
     }
     out
 }
 
+pub fn descendant_ids(s: &V, root_id: &str) -> Vec<String> {
+    let tasks = rows(s, "tasks");
+    descendant_indexes(tasks, root_id, None, false)
+        .into_iter()
+        .map(|i| txt(&tasks[i], "id").to_owned())
+        .collect()
+}
+
 /// Idempotently promote any legacy inline `subtasks` arrays into real child task rows.
 pub fn migrate_inline_subtasks(s: &mut V) {
-    let Some(tasks) = s.get("tasks").and_then(V::as_array).cloned() else {
+    let Some(tasks) = s.get_mut("tasks").and_then(V::as_array_mut) else {
         return;
     };
+    if !tasks.iter().any(|t| t.get("subtasks").is_some()) {
+        return;
+    }
+    let tasks = std::mem::take(tasks);
     let mut existing_ids: std::collections::HashSet<String> =
         tasks.iter().map(|t| txt(t, "id").to_owned()).collect();
     let mut updated = Vec::with_capacity(tasks.len());
@@ -326,6 +350,48 @@ pub fn route(s: &V, b: &mut V) {
     }
 }
 
+fn timed_due(t: &V) -> Option<i64> {
+    if txt(t, "time").is_empty() {
+        return None;
+    }
+    let date = txt(t, "day").parse::<NaiveDate>().ok()?;
+    let time = chrono::NaiveTime::parse_from_str(txt(t, "time"), "%H:%M").ok()?;
+    crate::notifications::resolve_due_timestamp(date.and_time(time), txt(t, "zone"))
+}
+
+fn viewer_time(t: &V) -> Option<chrono::DateTime<Local>> {
+    if txt(t, "zone").is_empty() {
+        return None;
+    }
+    chrono::DateTime::from_timestamp(timed_due(t)?, 0).map(|d| d.with_timezone(&Local))
+}
+
+pub fn display_day(t: &V) -> std::borrow::Cow<'_, str> {
+    match viewer_time(t) {
+        Some(local) => local.date_naive().to_string().into(),
+        None => txt(t, "day").into(),
+    }
+}
+
+pub fn display_time(t: &V) -> std::borrow::Cow<'_, str> {
+    match viewer_time(t) {
+        Some(local) => local.format("%H:%M").to_string().into(),
+        None => txt(t, "time").into(),
+    }
+}
+
+fn overdue_at(t: &V, today: &str, stamp: i64) -> bool {
+    let day = txt(t, "day");
+    if t["done"] == true || day.is_empty() || t["deleted"] == true {
+        return false;
+    }
+    timed_due(t).map_or_else(|| day < today, |due| due < stamp)
+}
+
+pub fn is_overdue(t: &V, today: &str) -> bool {
+    overdue_at(t, today, chrono::Utc::now().timestamp())
+}
+
 pub fn matches_view_indexed(
     t: &V,
     view: &str,
@@ -359,12 +425,17 @@ pub fn matches_view_indexed(
         }
         return txt(t, "project") == view && visible_done_projs.contains(view);
     }
-    let due = txt(t, "day");
     match view {
         "inbox" => txt(t, "project") == inbox_id,
-        "today" => !due.is_empty() && due <= now,
-        "tomorrow" => due == next,
-        "next" => !due.is_empty() && due >= next,
+        "today" => {
+            let due = display_day(t);
+            !due.is_empty() && due.as_ref() <= now
+        }
+        "tomorrow" => display_day(t).as_ref() == next,
+        "next" => {
+            let due = display_day(t);
+            !due.is_empty() && due.as_ref() >= next
+        }
         "recurring" => t["daily"] == true,
         "completed" | "trash" => false,
         _ => txt(t, "project") == view,
@@ -394,33 +465,44 @@ pub fn matches_view(s: &V, t: &V, view: &str, now: &str, next: &str) -> bool {
 }
 
 pub fn count(t: &V, today: &str) -> String {
-    if t["daily"] == true && t["done"] != true {
-        if let (Ok(d), Ok(n)) = (
-            txt(t, "day").parse::<NaiveDate>(),
-            today.parse::<NaiveDate>(),
-        ) {
-            if d < n {
-                return format!("  ×{}", repeats::missed(t, n).unwrap_or(1));
-            }
-        }
+    if t["daily"] != true || !is_overdue(t, today) {
+        return String::new();
     }
-    String::new()
+    let now = crate::notifications::task_clock(txt(t, "zone"), Local::now());
+    let cutoff = match chrono::NaiveTime::parse_from_str(txt(t, "time"), "%H:%M") {
+        Ok(time) if time < now.time() => now.date_naive().succ_opt(),
+        Ok(_) => Some(now.date_naive()),
+        Err(_) => today.parse::<NaiveDate>().ok(),
+    };
+    let due = cutoff.and_then(|day| repeats::missed(t, day)).unwrap_or(1);
+    let rec = &t["recurrence"];
+    let used = rec["consumedCount"]
+        .as_u64()
+        .unwrap_or_else(|| rec["completedCount"].as_u64().unwrap_or(0));
+    let visible = rec["maxCount"].as_u64().map_or(u64::from(due), |n| {
+        u64::from(due).min(n.saturating_sub(used))
+    });
+    format!("  ×{visible}")
 }
 
 pub fn undo_repeat(s: &mut V, prev: &V) -> bool {
     let record = &s["repeatUndo"];
     if record["source"]["id"] != prev["id"] {
-        return true;
+        return false;
     }
     let generated: std::collections::HashMap<String, &V> = rows(record, "children")
         .iter()
-        .chain([&record["next"]])
+        .chain(record.get("next").filter(|t| t.is_object()))
         .map(|t| (txt(t, "id").to_owned(), t))
         .collect();
     let mut found = 0;
+    let mut source_exists = false;
     for t in rows(s, "tasks") {
-        if t["id"] == prev["id"] && *t != record["source"] {
-            return false;
+        if t["id"] == prev["id"] {
+            if *t != record["source"] {
+                return false;
+            }
+            source_exists = true;
         }
         if let Some(expected) = generated.get(txt(t, "id")) {
             if *expected != t {
@@ -431,7 +513,7 @@ pub fn undo_repeat(s: &mut V, prev: &V) -> bool {
             return false;
         }
     }
-    if found != generated.len() {
+    if !source_exists || found != generated.len() {
         return false;
     }
     let ids: std::collections::HashSet<_> = generated.into_keys().collect();
@@ -473,6 +555,28 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
         .iter()
         .position(|t| t["id"] == b["id"])
         .map(|i| list.remove(i));
+    if !project && let Some(old) = &before {
+        if b["daily"] == false && old["daily"] == true {
+            b.as_object_mut().unwrap().remove("recurrence");
+            b.as_object_mut().unwrap().remove("completedCount");
+        }
+        for field in ["deleted", "done"] {
+            if old[field] == true && b.get(field).is_none() {
+                b[field] = json!(false);
+            }
+        }
+    }
+    let completed =
+        if !project && b["done"] == true && before.as_ref().is_some_and(|t| t["done"] != true) {
+            let at = crate::notifications::task_clock(txt(&b, "zone"), Local::now());
+            b["completedAt"] = json!(at.to_rfc3339());
+            Some(at.naive_local())
+        } else {
+            if !project && b["done"] == false {
+                b.as_object_mut().unwrap().remove("completedAt");
+            }
+            None
+        };
     if !project {
         // Restore child as top-level if its parent is still trashed.
         if before.as_ref().is_some_and(|t| t["deleted"] == true)
@@ -504,48 +608,32 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
                 .as_ref()
                 .map(|old| txt(old, "project").to_owned())
                 .unwrap_or_else(|| txt(&b, "project").to_owned());
-            let mut stack = vec![root_id.clone()];
-            let mut seen = std::collections::HashSet::new();
-            seen.insert(root_id);
-            let mut desc_ids = std::collections::HashSet::new();
-            while let Some(cur) = stack.pop() {
-                for row in list.iter() {
-                    if txt(row, "parent") == cur && txt(row, "project") == orig_proj {
-                        let cid = txt(row, "id").to_owned();
-                        if seen.insert(cid.clone()) {
-                            desc_ids.insert(cid.clone());
-                            stack.push(cid);
-                        }
+            for i in descendant_indexes(list, &root_id, Some(&orig_proj), false) {
+                let row = &mut list[i];
+                if moved_proj {
+                    row["project"] = b["project"].clone();
+                }
+                if trashed_now && row["deleted"] != true {
+                    row["deleted"] = json!(true);
+                    if local {
+                        row["trashedBy"] = b["id"].clone();
                     }
                 }
-            }
-            for row in list.iter_mut() {
-                if desc_ids.contains(txt(row, "id")) {
-                    if moved_proj {
-                        row["project"] = b["project"].clone();
-                    }
-                    if trashed_now && row["deleted"] != true {
-                        row["deleted"] = json!(true);
-                        if local {
-                            row["trashedBy"] = b["id"].clone();
-                        }
-                    }
-                    if restored_now && (!local || row["trashedBy"] == b["id"]) {
-                        row["deleted"] = json!(false);
-                        row.as_object_mut().unwrap().remove("trashedBy");
-                    }
+                if restored_now && (!local || row["trashedBy"] == b["id"]) {
+                    row["deleted"] = json!(false);
+                    row.as_object_mut().unwrap().remove("trashedBy");
                 }
             }
         }
     }
     if local
-        && !project
         && b["daily"] == true
-        && b["done"] == true
-        && before.as_ref().is_some_and(|t| t["done"] != true)
+        && b["deleted"] != true
+        && let Some(at) = completed
     {
+        generated = Some(json!({"source":b}));
         if let Ok(date) = txt(&b, "day").parse::<NaiveDate>() {
-            if let Some(next_date) = repeats::next_after_completion(&b, Local::now().date_naive()) {
+            if let Ok(Some((next_date, consumed))) = repeats::advance(&b, at) {
                 let succ_id = uid();
                 let mut next = b.clone();
                 next["id"] = json!(succ_id);
@@ -553,46 +641,31 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
                 next["day"] = json!(next_date.to_string());
                 if let Some(rec) = next.get_mut("recurrence").and_then(V::as_object_mut) {
                     let prev = rec.get("completedCount").and_then(V::as_u64).unwrap_or(0);
-                    rec.insert("completedCount".into(), json!(prev + 1));
+                    rec.insert("completedCount".into(), json!(prev.saturating_add(1)));
+                    rec.insert("consumedCount".into(), json!(consumed));
                 }
                 let prev = next["completedCount"].as_u64().unwrap_or(0);
-                next["completedCount"] = json!(prev + 1);
+                next["completedCount"] = json!(prev.saturating_add(1));
+                next.as_object_mut().unwrap().remove("completedAt");
                 next.as_object_mut().unwrap().remove("comments");
                 next["done"] = json!(false);
                 // Clone non-deleted descendant child tasks onto the new recurring occurrence.
                 let orig_root = txt(&b, "id").to_owned();
                 let mut id_map = std::collections::HashMap::new();
                 id_map.insert(orig_root.clone(), succ_id);
-                let mut queue = std::collections::VecDeque::new();
-                queue.push_back(orig_root);
                 let mut cloned = Vec::new();
-                while let Some(cur_par) = queue.pop_front() {
-                    let new_par = id_map.get(&cur_par).cloned().unwrap_or_default();
-                    let matches: Vec<V> = list
-                        .iter()
-                        .filter(|row| {
-                            txt(row, "parent") == cur_par
-                                && row["project"] == b["project"]
-                                && row["deleted"] != true
-                        })
-                        .cloned()
-                        .collect();
-                    for mut child in matches {
-                        let old_cid = txt(&child, "id").to_owned();
-                        if id_map.contains_key(&old_cid) {
-                            continue;
-                        }
-                        let new_cid = uid();
-                        id_map.insert(old_cid.clone(), new_cid.clone());
-                        child["id"] = json!(new_cid);
-                        child["parent"] = json!(new_par);
-                        child["project"] = b["project"].clone();
-                        child["done"] = json!(false);
-                        child.as_object_mut().unwrap().remove("comments");
-                        child.as_object_mut().unwrap().remove("icsUid");
-                        cloned.push(child);
-                        queue.push_back(old_cid);
+                for i in descendant_indexes(list, &orig_root, Some(txt(&b, "project")), true) {
+                    let mut child = list[i].clone();
+                    let new_par = id_map[txt(&child, "parent")].clone();
+                    let new_cid = uid();
+                    id_map.insert(txt(&child, "id").to_owned(), new_cid.clone());
+                    child["id"] = json!(new_cid);
+                    child["parent"] = json!(new_par);
+                    child["done"] = json!(false);
+                    for key in ["comments", "completedAt", "icsUid"] {
+                        child.as_object_mut().unwrap().remove(key);
                     }
+                    cloned.push(child);
                 }
                 generated = Some(json!({"source":b,"next":next,"children":cloned}));
                 list.push(next);
@@ -641,6 +714,8 @@ pub struct LocalSettings {
     pub window_height: f32,
     #[serde(default = "def_sidebar_width")]
     pub sidebar_width: f32,
+    #[serde(default = "def_detail_width")]
+    pub detail_width: f32,
     #[serde(default = "def_true")]
     pub projects_open: bool,
     #[serde(default)]
@@ -664,7 +739,10 @@ fn def_height() -> f32 {
     760.0
 }
 fn def_sidebar_width() -> f32 {
-    264.0
+    300.0
+}
+fn def_detail_width() -> f32 {
+    392.0
 }
 
 impl Default for LocalSettings {
@@ -677,6 +755,7 @@ impl Default for LocalSettings {
             window_width: def_width(),
             window_height: def_height(),
             sidebar_width: def_sidebar_width(),
+            detail_width: def_detail_width(),
             projects_open: true,
             tags_open: false,
         }
@@ -691,7 +770,7 @@ impl Store {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("{}/.local/share", std::env::var("HOME").unwrap()));
-        let path = std::path::Path::new(&root).join("hina");
+        let path = std::path::Path::new(&root).join(crate::DATA_DIR);
         std::fs::create_dir_all(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let db = Connection::open(path.join("tasks.sqlite")).unwrap();
@@ -704,7 +783,8 @@ impl Store {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("{}/.config", std::env::var("HOME").unwrap()));
-        let vault = Vault::open(&std::path::Path::new(&config).join("hina"), &db);
+        edits::init(&db);
+        let vault = Vault::open(&std::path::Path::new(&config).join(crate::DATA_DIR), &db);
         Self(
             db,
             crate::photos::Photos(std::sync::Arc::new(vault), path.join("pictures")),
@@ -741,14 +821,17 @@ impl Store {
             .optional()
             .unwrap()
             .map(|x| {
-                serde_json::from_slice(
+                let mut state = serde_json::from_slice(
                     &self
                         .1
                         .0
                         .decrypt(id, &x)
                         .expect("HINA-DESK01 Cannot decrypt Hina profile"),
                 )
-                .expect("HINA-DESK01 Invalid stored profile")
+                .expect("HINA-DESK01 Invalid stored profile");
+                self.replay(id, &x[..12], &mut state)
+                    .expect("HINA-DESK01 Cannot restore profile edits");
+                state
             })
             .unwrap_or_else(|| {
                 if id == "local" {
@@ -762,23 +845,10 @@ impl Store {
     }
 
     pub fn save_blob(&self, id: &str, bytes: Vec<u8>) -> bool {
-        self.0
-            .execute(
-                "INSERT OR REPLACE INTO profiles VALUES(?1,?2)",
-                params![id, bytes],
-            )
-            .is_ok()
+        self.checkpoint(id, &bytes).is_ok()
     }
     pub fn save(&self, s: &V) -> bool {
-        self.0
-            .execute(
-                "INSERT OR REPLACE INTO profiles VALUES(?1,?2)",
-                params![
-                    txt(s, "id"),
-                    self.1.0.encrypt(txt(s, "id"), s.to_string().as_bytes())
-                ],
-            )
-            .is_ok()
+        self.save_blob(txt(s, "id"), self.1.0.encrypt_profile(s))
     }
 
     pub fn select(&self, id: &str) -> bool {
@@ -864,26 +934,65 @@ pub fn purge_trash_local(s: &mut V) -> usize {
     removed
 }
 
-/// Copy non-deleted local tasks and custom local projects into an online profile using fresh IDs.
+pub fn private_project(s: &V, project: &V) -> bool {
+    if project["deleted"] == true
+        || project["shared"] == true
+        || !rows(project, "members").is_empty()
+    {
+        return false;
+    }
+    if s["id"] == "local" {
+        return true;
+    }
+    if project["owner"].is_null()
+        && project["id"] == project["name"]
+        && matches!(txt(project, "id"), "inbox" | "date")
+    {
+        return true;
+    }
+    txt(s, "id").rsplit_once('|').is_some_and(|(_, owner)| {
+        !owner.is_empty() && project["owner"] == owner && project["shared"] == false
+    })
+}
+
 fn private_target(s: &V, name: &str) -> Option<String> {
-    let owner = txt(s, "id").rsplit('|').next()?;
     rows(s, "projects")
         .iter()
-        .find(|p| {
-            p["name"] == name
-                && p["deleted"] != true
-                && p["shared"] != true
-                && (p["owner"] == owner || (p["owner"].is_null() && p["id"] == name))
-        })
+        .find(|p| p["name"] == name && private_project(s, p))
         .map(|p| txt(p, "id").to_owned())
 }
+
+pub fn import_targets(s: &V) -> Option<(String, String)> {
+    if s["id"] != "local" && s["supportsPrivateOnly"] != true {
+        return None;
+    }
+    Some((private_target(s, "inbox")?, private_target(s, "date")?))
+}
+
+pub fn can_import(s: &V) -> bool {
+    import_targets(s).is_some()
+}
+
+pub fn private_tasks(s: &V) -> impl Iterator<Item = &V> {
+    let targets: std::collections::HashSet<_> = rows(s, "projects")
+        .iter()
+        .filter(|p| private_project(s, p))
+        .map(|p| txt(p, "id"))
+        .collect();
+    rows(s, "tasks")
+        .iter()
+        .filter(move |t| targets.contains(txt(t, "project")))
+}
+
 fn enqueue_copy(s: &mut V, t: V) {
-    s["pending"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"body":t,"mutation":uid()}));
+    let mut command = json!({"body":t,"mutation":uid()});
+    if s["supportsPrivateOnly"] == true {
+        command["privateOnly"] = json!(true);
+    }
+    s["pending"].as_array_mut().unwrap().push(command);
     s["tasks"].as_array_mut().unwrap().push(t);
 }
+/// Copy non-deleted local tasks and custom projects into an online profile using fresh IDs.
 pub fn migrate_local_to_account(
     local: &V,
     account: &mut V,
@@ -1054,15 +1163,24 @@ pub struct Session {
     pub family: String,
     pub proof_key: String,
     tokens: std::sync::Arc<std::sync::Mutex<SessionTokens>>,
+    agent: ureq::Agent,
 }
 
 impl Session {
+    fn agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .into()
+    }
     pub fn new(host: String) -> Self {
         Self {
             host,
             server_id: String::new(),
             family: String::new(),
             proof_key: String::new(),
+            agent: Self::agent(),
             tokens: std::sync::Arc::new(std::sync::Mutex::new(SessionTokens::default())),
         }
     }
@@ -1128,12 +1246,7 @@ impl Session {
         if !url.starts_with("https://") || url.contains(['@', '?', '#']) {
             return Err("HINA-DESK04 HTTPS required".into());
         }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(15)))
-            .build()
-            .into();
-        Ok((agent, url))
+        Ok((self.agent.clone(), url))
     }
 
     fn call_with_token(
@@ -1210,6 +1323,7 @@ impl Session {
             server_id: self.server_id.clone(),
             family: self.family.clone(),
             proof_key: self.proof_key.clone(),
+            agent: Self::agent(),
             tokens: std::sync::Arc::new(std::sync::Mutex::new(SessionTokens::default())),
         };
         let nonce = random_hex(16);
@@ -1229,6 +1343,10 @@ impl Session {
 
     pub fn sync(&self, s: &V, photos: &crate::photos::Photos) -> Result<V, String> {
         let rejected = |msg: &str| matches!(msg, "HTTP 409" | "HTTP 403" | "HTTP 400" | "HTTP 413");
+        let queued = batch(s);
+        let private_supported = !queued.iter().any(|edit| edit["privateOnly"] == true)
+            || self.call("sync", &json!({"changes":[],"ackOnly":true}))?["supportsPrivateOnly"]
+                == true;
         let mut failed = Vec::new();
         for p in rows(s, "create") {
             if let Err(e) = self.call("projects", p) {
@@ -1240,11 +1358,19 @@ impl Session {
         }
         let mut blocked = Vec::new();
         let mut changes = Vec::new();
-        for edit in batch(s) {
+        for edit in &queued {
+            let id = txt(&edit["body"], "id");
+            if blocked.iter().any(|blocked_id| blocked_id == id) {
+                continue;
+            }
+            if edit["privateOnly"] == true && !private_supported {
+                blocked.push(id.to_owned());
+                continue;
+            }
             match photos.prepare(self, txt(s, "id"), edit) {
                 Ok(cmd) => changes.push(cmd),
-                Err(e) if e == "Offline" || e == "HTTP 401" => return Err(e),
-                Err(_) => blocked.push(txt(&edit["body"], "id").to_owned()),
+                Err(e) if retry_upload(&e) => return Err(e),
+                Err(_) => blocked.push(id.to_owned()),
             }
         }
         changes.retain(|c| !blocked.iter().any(|id| c["body"]["id"] == *id));
@@ -1257,6 +1383,9 @@ impl Session {
             let mut first = self.call("sync", &request)?;
             let mut offset = 0;
             let mut more = first["moreTasks"] == true;
+            if more {
+                prepare_continuation(&mut request, &first);
+            }
             while more {
                 offset += 80;
                 request["page"] = json!(offset);
@@ -1323,7 +1452,7 @@ impl Session {
         reply["blocked"] = json!(blocked);
         reply["failedProjects"] = json!(failed);
         reply["sent"] = json!(
-            batch(s)
+            queued
                 .iter()
                 .map(|c| txt(c, "mutation"))
                 .collect::<Vec<_>>()
@@ -1366,9 +1495,9 @@ impl Session {
         let mut child = Command::new("/usr/bin/secret-tool")
             .args([
                 "store",
-                "--label=Hina",
+                &format!("--label={}", crate::APP_NAME),
                 "application",
-                "hina",
+                crate::DATA_DIR,
                 "account",
                 id,
             ])
@@ -1396,7 +1525,7 @@ impl Session {
 
     pub fn restore(id: String, fallback_host: String) -> Option<Self> {
         let out = std::process::Command::new("/usr/bin/secret-tool")
-            .args(["lookup", "application", "hina", "account", &id])
+            .args(["lookup", "application", crate::DATA_DIR, "account", &id])
             .output()
             .ok()?;
         let token = String::from_utf8(out.stdout).ok()?.trim().to_owned();
@@ -1414,6 +1543,7 @@ impl Session {
                 server_id: txt(&data, "serverId").into(),
                 family: txt(&data, "family").into(),
                 proof_key: txt(&data, "proofKey").into(),
+                agent: Self::agent(),
                 tokens: std::sync::Arc::new(std::sync::Mutex::new(SessionTokens {
                     token: txt(&data, "token").into(),
                     refresh: txt(&data, "refresh").into(),
@@ -1424,6 +1554,30 @@ impl Session {
             None
         }
     }
+}
+
+fn prepare_continuation(request: &mut V, first: &V) {
+    if first["supportsAcknowledgedIds"] != true || rows(request, "changes").is_empty() {
+        return;
+    }
+    let ids = rows(request, "changes")
+        .iter()
+        .map(|edit| edit["body"]["id"].clone())
+        .collect();
+    request["acknowledgedIds"] = V::Array(ids);
+    request["changes"] = json!([]);
+}
+
+fn retry_upload(error: &str) -> bool {
+    if error == "Offline" {
+        return true;
+    }
+    matches!(
+        error
+            .strip_prefix("HTTP ")
+            .and_then(|code| code.parse::<u16>().ok()),
+        Some(401 | 408 | 425 | 429 | 500..=599)
+    )
 }
 
 pub fn batch(s: &V) -> Vec<&V> {
@@ -1458,16 +1612,16 @@ pub fn reconcile(mut s: V, reply: &V, n: usize, p: usize) -> V {
             .map(|t| (txt(t, "id"), txt(t, "project")))
             .collect();
         tasks.extend(
-            rows(&s, "tasks")
-                .iter()
+            std::mem::take(s["tasks"].as_array_mut().unwrap())
+                .into_iter()
                 .filter(|t| {
                     !replaced.contains(txt(t, "id"))
                         && !removed.contains(&(txt(t, "id"), txt(t, "project")))
-                })
-                .cloned(),
+                }),
         );
     }
     s["versions"] = reply["versions"].clone();
+    s["supportsPrivateOnly"] = json!(reply["supportsPrivateOnly"] == true);
     if reply["preferences"].is_object() {
         s["preferences"] = reply["preferences"].clone();
     }
@@ -1557,6 +1711,160 @@ pub fn keep_copy(s: &mut V) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_store(path: &std::path::Path) -> Store {
+        std::fs::create_dir_all(path).unwrap();
+        let db = Connection::open(path.join("tasks.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY, body BLOB NOT NULL)",
+        )
+        .unwrap();
+        edits::init(&db);
+        let vault = Vault::open(path, &db);
+        Store(
+            db,
+            crate::photos::Photos(std::sync::Arc::new(vault), path.to_owned()),
+        )
+    }
+
+    #[test]
+    fn edits_survive_reopen_and_failed_checkpoint() {
+        let path = std::env::temp_dir().join(uid());
+        let store = test_store(&path);
+        let mut old = empty();
+        old["id"] = json!("account");
+        old["tasks"] = json!([{"id":"a","title":"draft"}]);
+        assert!(store.save(&old));
+        let mut one = old.clone();
+        one["tasks"][0]["title"] = json!("personal task");
+        one["pending"] = json!([{"mutation":"m1","body":one["tasks"][0]}]);
+        assert!(store.save_edit(&old, &one));
+        let mut two = one.clone();
+        two["tasks"].as_array_mut().unwrap().push(json!({"id":"b"}));
+        two["pending"][0]["mutation"] = json!("m2");
+        assert!(store.save_edit(&one, &two));
+        assert!(store.save(&empty()));
+        drop(store);
+        let store = test_store(&path);
+        assert_eq!(store.load("account"), two);
+        assert_eq!(store.load("local"), empty());
+        let count = || {
+            store
+                .0
+                .query_row(
+                    "SELECT count(*) FROM profile_edits WHERE profile='account' AND seq>0",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count(), 2);
+        store.0.execute_batch("CREATE TRIGGER reject_update BEFORE DELETE ON profile_edits BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
+        assert!(!store.save(&old));
+        assert_eq!(store.load("account"), two);
+        store
+            .0
+            .execute_batch("DROP TRIGGER reject_update;")
+            .unwrap();
+        assert!(store.save_edit(&two, &old));
+        assert_eq!(store.load("account"), old);
+        assert_eq!(count(), 0);
+        store.0.execute_batch("PRAGMA query_only=ON;").unwrap();
+        assert!(!store.save_edit(&old, &one));
+        assert_eq!(store.load("account"), old);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn existing_snapshot_is_checkpointed_before_first_edit() {
+        let path = std::env::temp_dir().join(uid());
+        let store = test_store(&path);
+        let mut legacy = empty();
+        legacy["tasks"] = json!([{"id":"a","project":"inbox","subtasks":[{"title":"child"}]}]);
+        let bytes = store.1.0.encrypt_profile(&legacy);
+        store
+            .0
+            .execute("INSERT INTO profiles VALUES('local', ?1)", [bytes])
+            .unwrap();
+        let old = store.load("local");
+        let mut next = old.clone();
+        next["tasks"][0]["done"] = json!(true);
+        assert!(store.save_edit(&old, &next));
+        drop(store);
+        let store = test_store(&path);
+        assert_eq!(store.load("local"), next);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual benchmark, uses a disposable on-disk database"]
+    fn benchmark_profile_save() {
+        let path = std::env::temp_dir().join(uid());
+        let store = test_store(&path);
+        for n in [200, 5_000, 20_000] {
+            let mut profile = empty();
+            profile["tasks"] = V::Array(
+                (0..n)
+                    .map(|i| {
+                        json!({
+                            "id":format!("task-{i:08}"),"title":format!("Задача {i}"),
+                            "project":"date","day":"2026-12-27","priority":4,
+                            "description":"Пример описания для проверки сохранения.".repeat(2),
+                            "done":false
+                        })
+                    })
+                    .collect(),
+            );
+            assert!(store.save(&profile));
+            let mut next = profile.clone();
+            let mut prior = profile.clone();
+            prior["id"] = json!("prior");
+            store
+                .0
+                .execute(
+                    "INSERT OR REPLACE INTO profiles VALUES('prior',?1)",
+                    [store.1.0.encrypt_profile(&prior)],
+                )
+                .unwrap();
+            let mut samples = [Vec::new(), Vec::new()];
+            for trial in 0..=11 {
+                for run in 0..2 {
+                    let mode = (trial + run) % 2;
+                    next["tasks"][0]["done"] = json!(trial % 2 == 0);
+                    prior["tasks"][0]["done"] = next["tasks"][0]["done"].clone();
+                    let start = std::time::Instant::now();
+                    if mode == 0 {
+                        let bytes = store.1.0.encrypt("prior", prior.to_string().as_bytes());
+                        store
+                            .0
+                            .execute(
+                                "INSERT OR REPLACE INTO profiles VALUES(?1,?2)",
+                                params!["prior", bytes],
+                            )
+                            .unwrap();
+                    } else {
+                        assert!(store.save_edit(&profile, &next));
+                    }
+                    if trial > 0 {
+                        samples[mode].push(start.elapsed().as_micros());
+                    }
+                }
+                std::mem::swap(&mut profile, &mut next);
+            }
+            assert_eq!(store.load("local"), profile);
+            for sample in &mut samples {
+                sample.sort_unstable();
+            }
+            println!(
+                "{n} tasks, 11 saves per method, median µs: old={} new={}",
+                samples[0][5], samples[1][5]
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn restoring_parent_leaves_previously_trashed_child_alone() {
         let mut s = empty();
@@ -1595,6 +1903,65 @@ mod tests {
         );
     }
     #[test]
+    fn timed_overdue_uses_instant_and_untimed_uses_calendar_date() {
+        let t = json!({"day":"2026-12-21","time":"09:00","zone":"+0300"});
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-21T06:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert!(!overdue_at(&t, "2026-12-21", at - 1));
+        assert!(overdue_at(&t, "2026-12-21", at + 1));
+        let untimed = json!({"day":"2026-12-21","zone":"+0300"});
+        assert!(!overdue_at(&untimed, "2026-12-21", at + 1));
+        assert!(overdue_at(&untimed, "2026-12-22", at + 86400));
+        assert_eq!(display_day(&untimed), "2026-12-21");
+        let local = chrono::DateTime::from_timestamp(at, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(display_day(&t), local.date_naive().to_string());
+        assert_eq!(display_time(&t), local.format("%H:%M").to_string());
+    }
+
+    #[test]
+    fn repeat_reset_and_terminal_undo_do_not_reuse_prior_state() {
+        let mut s = empty();
+        let base = json!({"id":"a","daily":true,"day":"2026-01-03","project":"date","completedCount":1,
+            "recurrence":{"freq":"daily","consumedCount":2,"completedCount":1,"maxCount":3}});
+        apply(&mut s, base.clone(), false);
+        let mut done = base.clone();
+        done["done"] = json!(true);
+        apply(&mut s, done, false);
+        assert_eq!(rows(&s, "tasks").len(), 1);
+        assert!(s["tasks"][0]["completedAt"].is_string());
+        assert!(undo_repeat(&mut s, &base));
+        apply(&mut s, base.clone(), false);
+        assert!(s["tasks"][0]["completedAt"].is_null());
+        let mut reset = base.clone();
+        reset["daily"] = json!(false);
+        apply(&mut s, reset, false);
+        assert!(s["tasks"][0].get("recurrence").is_none());
+        assert!(s["tasks"][0].get("completedCount").is_none());
+        assert!(!undo_repeat(&mut s, &base));
+    }
+
+    #[test]
+    fn offline_completion_sends_timestamp_and_undo_explicitly_clears_done() {
+        let mut s = empty();
+        s["id"] = json!("server|owner");
+        let body =
+            json!({"id":"a","title":"Read","project":"date","day":"2026-01-02","zone":"+0300"});
+        s["tasks"] = json!([body]);
+        let mut done = body.clone();
+        done["done"] = json!(true);
+        apply(&mut s, done, false);
+        let completed =
+            chrono::DateTime::parse_from_rfc3339(txt(&s["pending"][0]["body"], "completedAt"))
+                .unwrap();
+        assert_eq!(completed.offset().local_minus_utc(), 10800);
+        apply(&mut s, body, false);
+        assert_eq!(s["pending"][1]["body"]["done"], false);
+    }
+
+    #[test]
     fn repeat_undo_requires_unmodified_successor() {
         let mut s = empty();
         let old =
@@ -1630,6 +1997,38 @@ mod tests {
         keep_copy(&mut s);
         assert_eq!(s["pending"][1]["body"]["project"], "inbox");
     }
+    #[test]
+    fn continuation_keeps_versions_and_only_sends_ids_on_capable_servers() {
+        let changes =
+            json!([{"mutation":"x","body":{"id":"a"}},{"mutation":"y","body":{"id":"b"}}]);
+        let original = json!({"page":0,"versions":{"p":1},"changes":changes});
+        let mut request = original.clone();
+        prepare_continuation(&mut request, &json!({}));
+        assert_eq!(request, original);
+        prepare_continuation(
+            &mut request,
+            &json!({"supportsAcknowledgedIds":true,"versions":{"p":2}}),
+        );
+        assert_eq!(request["changes"], json!([]));
+        assert_eq!(request["acknowledgedIds"], json!(["a", "b"]));
+        assert_eq!(request["versions"], original["versions"]);
+    }
+
+    #[test]
+    fn upload_retries_only_temporary_failures_and_authentication() {
+        for err in [
+            "HTTP 400",
+            "HTTP 403",
+            "HTTP 413",
+            "HINA-DESK05 Invalid image",
+        ] {
+            assert!(!retry_upload(err));
+        }
+        for err in ["HTTP 401", "HTTP 408", "HTTP 429", "HTTP 503", "Offline"] {
+            assert!(retry_upload(err));
+        }
+    }
+
     #[test]
     fn isolate_conflict() {
         let mut s = empty();
