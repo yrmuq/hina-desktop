@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use ttf_parser::{Face, GlyphId, RasterImageFormat};
 
+const CANTARELL: &[u8] = include_bytes!("../assets/Cantarell-Regular.otf");
+
 const FONT_FILES: &[&str] = &[
     "Roboto-Regular.ttf",
     "Roboto-Medium.ttf",
@@ -156,7 +158,10 @@ pub fn emoji_image(em: &str) -> Option<Arc<RenderImage>> {
 }
 
 pub fn load_bundled_fonts(cx: &mut App) {
-    let mut loaded: Vec<Cow<'static, [u8]>> = Vec::new();
+    let mut loaded: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(CANTARELL),
+        Cow::Borrowed(include_bytes!("../assets/Cantarell-Bold.otf")),
+    ];
     for file in FONT_FILES {
         if let Some(bytes) = find_font_bytes(file) {
             if *file == "NotoColorEmoji.ttf" {
@@ -168,14 +173,20 @@ pub fn load_bundled_fonts(cx: &mut App) {
             loaded.push(Cow::Owned(bytes));
         }
     }
-    if !loaded.is_empty() {
-        let _ = cx.text_system().add_fonts(loaded);
-    }
+    let _ = cx.text_system().add_fonts(loaded);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_cantarell_covers_both_interface_languages() {
+        let font = Face::parse(CANTARELL, 0).unwrap();
+        for ch in "HinaСвойстваЁё".chars() {
+            assert!(font.glyph_index(ch).is_some(), "missing glyph for {ch}");
+        }
+    }
 
     #[test]
     fn extracts_noto_cbdt_pngs_when_font_present() {

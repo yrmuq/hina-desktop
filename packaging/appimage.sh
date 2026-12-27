@@ -15,6 +15,7 @@ install -m755 "$binary" "$appdir/usr/bin/hina-desktop"
 install -m644 "$root/languages/English.ini" "$appdir/usr/share/hina/languages/English.ini"
 install -m644 "$root/languages/Russian.ini" "$appdir/usr/share/hina/languages/Russian.ini"
 install -m644 "$root/LICENSE" "$appdir/usr/share/doc/hina/LICENSE"
+install -m644 "$root/assets/NOTICE" "$appdir/usr/share/doc/hina/NOTICE"
 if [[ -n "$fonts_dir" && -d "$fonts_dir" ]]; then
     for f in Roboto-Regular.ttf Roboto-Medium.ttf Roboto-Bold.ttf NotoColorEmoji.ttf; do
         if [[ -f "$fonts_dir/$f" ]]; then

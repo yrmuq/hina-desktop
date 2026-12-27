@@ -29,6 +29,7 @@ modules:
       - install -Dm644 languages/English.ini /app/share/hina/languages/English.ini
       - install -Dm644 languages/Russian.ini /app/share/hina/languages/Russian.ini
       - install -Dm644 LICENSE /app/share/doc/hina/LICENSE
+      - install -Dm644 assets/NOTICE /app/share/doc/hina/NOTICE
     sources:
       - type: dir
         path: ../../

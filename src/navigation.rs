@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
 pub struct Navigation {
+    pub inactive: HashSet<String>,
+    pub totals: HashMap<String, usize>,
+    show_completed: bool,
     pub counts: HashMap<String, usize>,
     pub tags: BTreeMap<String, usize>,
     pub positions: HashMap<String, usize>,
@@ -15,21 +18,35 @@ pub struct Navigation {
 }
 
 impl Navigation {
-    pub fn refresh(&mut self, state: &V, today: &str, tomorrow: &str) {
+    pub fn refresh(&mut self, state: &V, today: &str, tomorrow: &str, show_completed: bool) {
         let minute = chrono::Local::now().timestamp() / 60;
-        if self.today == today && (!self.timed || self.minute == minute) {
+        if self.show_completed == show_completed
+            && self.today == today
+            && (!self.timed || self.minute == minute)
+        {
             return;
         }
         *self = Self {
             today: today.to_owned(),
             minute,
+            show_completed,
             ..Default::default()
         };
         let deleted = deleted_ancestor_ids(state);
         let inbox = bound(state, "inbox");
+        let projects: Vec<_> = rows(state, "projects").iter().collect();
+        let tree = project_tree(&projects, &HashSet::new());
+        for (p, _, _) in &tree {
+            if p["archived"] == true
+                || p["deleted"] == true
+                || self.inactive.contains(txt(p, "parent"))
+            {
+                self.inactive.insert(txt(p, "id").to_owned());
+            }
+        }
         let show_done: HashSet<_> = rows(state, "projects")
             .iter()
-            .filter(|p| p["shared"] == true || p["showCompleted"] == true)
+            .filter(|p| show_completed || p["shared"] == true || p["showCompleted"] == true)
             .map(|p| txt(p, "id"))
             .collect();
         let mut add = |key: &str| {
@@ -54,6 +71,9 @@ impl Navigation {
                 continue;
             }
             let pid = txt(t, "project");
+            if self.inactive.contains(pid) {
+                continue;
+            }
             if t["done"] == true {
                 add("completed");
                 if t["daily"] != true && show_done.contains(pid) && pid != inbox {
@@ -86,6 +106,21 @@ impl Navigation {
             }
             if due.as_ref() >= tomorrow {
                 add("next")
+            }
+        }
+        for (project, depth, _) in tree.into_iter().rev() {
+            if self.inactive.contains(txt(project, "id")) {
+                continue;
+            }
+            let id = txt(project, "id");
+            let total = self.totals.entry(id.to_owned()).or_default();
+            *total += self.counts.get(id).copied().unwrap_or_default();
+            if depth > 0 {
+                let count = *total;
+                *self
+                    .totals
+                    .entry(txt(project, "parent").to_owned())
+                    .or_default() += count;
             }
         }
     }
@@ -143,10 +178,23 @@ mod tests {
     fn counts_keep_done_and_trashed_separate() {
         let state = json!({"id":"local","preferences":{"inboxProject":"inbox"},"projects":[{"id":"inbox","name":"inbox"}],"tasks":[{"id":"1","project":"inbox","day":"2027-01-02","tags":["x"]},{"id":"2","project":"inbox","done":true},{"id":"3","project":"inbox","deleted":true}]});
         let mut n = Navigation::default();
-        n.refresh(&state, "2027-01-01", "2027-01-02");
+        n.refresh(&state, "2027-01-01", "2027-01-02", false);
         for key in ["completed", "inbox", "trash", "next", "tomorrow"] {
             assert_eq!(n.counts[key], 1)
         }
         assert_eq!(n.tags["x"], 1);
+    }
+
+    #[test]
+    fn parent_totals_exclude_archives_and_refresh_on_preference_change() {
+        let state = json!({"projects":[{"id":"a"},{"id":"b","parent":"a"},{"id":"c","parent":"b"},{"id":"z","parent":"a","archived":true}],
+ "tasks":[{"id":"1","project":"c"},{"id":"2","project":"b","done":true},{"id":"3","project":"z"}]});
+        let mut n = Navigation::default();
+        n.refresh(&state, "2027-01-01", "2027-01-02", false);
+        assert_eq!(n.totals["a"], 1);
+        n.refresh(&state, "2027-01-01", "2027-01-02", true);
+        assert_eq!(n.totals["a"], 2);
+        assert_eq!(n.totals["b"], 2);
+        assert_eq!(n.counts["b"], 1);
     }
 }

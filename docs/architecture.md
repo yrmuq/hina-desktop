@@ -4,7 +4,7 @@ This is a specification. The client and library have not shipped. The [server ar
 
 ## UI and process lifetime
 
-Build a Rust GPUI application for native Wayland and native X11. Use Planify as a reference for hierarchy and direct editing. A sidebar holds search, Inbox, Today, Tomorrow, Next, Recurring, Completed, the expandable project tree, tags, trash and settings. The center is a virtualized task list with inline capture and a visible project selector. Open details in a side pane where space permits. Preserve scroll position and keyboard focus when a sync delta moves a row. Do not expose hidden bindings as duplicate projects.
+Build a Rust GPUI application for native Wayland and native X11. Use Planify as a reference for hierarchy and direct editing. A sidebar holds search, Inbox, Today, Tomorrow, Next, Recurring, Completed, the expandable project tree, tags, trash and settings. The virtualized list groups tasks by day or project. The right-hand editor overlays the list, preserving its width. Settings open in a centered dialog. Preserve scroll position and keyboard focus when a sync delta moves a row. Do not expose hidden bindings as duplicate projects.
 
 Keep Overdue above today. Tomorrow is also the first day of Next. Show one missed-count badge per recurring task. In shared lists show member initials alongside colored completion strikes. Completed occurrences go to Completed. Support reorder by dragging and keyboard, explicit undo and a visible pending or conflict state. Do not add a calendar grid, tray or language parsing to capture.
 

@@ -724,6 +724,16 @@ pub struct LocalSettings {
     pub projects_open: bool,
     #[serde(default)]
     pub tags_open: bool,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    pub show_completed: bool,
+    #[serde(default = "def_true")]
+    pub notifications: bool,
+    #[serde(default = "def_true")]
+    pub hide_notification_text: bool,
+    #[serde(default)]
+    pub timezone: String,
 }
 
 fn def_true() -> bool {
@@ -737,16 +747,16 @@ fn def_square() -> String {
     "square".into()
 }
 fn def_width() -> f32 {
-    1180.0
+    1122.0
 }
 fn def_height() -> f32 {
-    760.0
+    822.0
 }
 fn def_sidebar_width() -> f32 {
     300.0
 }
 fn def_detail_width() -> f32 {
-    392.0
+    375.0
 }
 
 impl Default for LocalSettings {
@@ -762,7 +772,25 @@ impl Default for LocalSettings {
             detail_width: def_detail_width(),
             projects_open: true,
             tags_open: false,
+            compact: false,
+            show_completed: false,
+            notifications: true,
+            hide_notification_text: true,
+            timezone: String::new(),
         }
+    }
+}
+
+impl LocalSettings {
+    fn decode(raw: &str) -> Option<Self> {
+        let value: V = serde_json::from_str(raw).ok()?;
+        // Earlier versions saved 392 even if the user never resized the pane.
+        let legacy = value.get("compact").is_none();
+        let mut settings: Self = serde_json::from_value(value).ok()?;
+        if legacy && settings.detail_width == 392.0 {
+            settings.detail_width = def_detail_width();
+        }
+        Some(settings)
     }
 }
 
@@ -803,7 +831,8 @@ impl Store {
             .optional()
             .ok()
             .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .as_deref()
+            .and_then(LocalSettings::decode)
             .unwrap_or_default()
     }
 
@@ -1715,6 +1744,34 @@ pub fn keep_copy(s: &mut V) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_settings_preserve_resized_panes_and_new_preferences() {
+        let mut cfg = LocalSettings::decode(r#"{"detail_width":392}"#).unwrap();
+        assert_eq!(
+            (cfg.window_width, cfg.window_height, cfg.detail_width),
+            (1122., 822., 375.)
+        );
+        assert!(cfg.notifications && cfg.hide_notification_text);
+        assert!(!cfg.compact && !cfg.show_completed && cfg.timezone.is_empty());
+        assert_eq!(
+            LocalSettings::decode(r#"{"detail_width":410}"#)
+                .unwrap()
+                .detail_width,
+            410.
+        );
+        cfg.detail_width = 392.;
+        cfg.compact = true;
+        cfg.show_completed = true;
+        cfg.notifications = false;
+        cfg.hide_notification_text = false;
+        cfg.timezone = "Europe/Moscow".into();
+        let raw = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(
+            serde_json::to_string(&LocalSettings::decode(&raw).unwrap()).unwrap(),
+            raw
+        );
+    }
+
     fn test_store(path: &std::path::Path) -> Store {
         std::fs::create_dir_all(path).unwrap();
         let db = Connection::open(path.join("tasks.sqlite")).unwrap();

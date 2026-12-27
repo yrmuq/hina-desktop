@@ -27,6 +27,7 @@ mod markdown;
 mod notifications;
 mod photos;
 mod repeats;
+mod reschedule;
 mod store;
 mod theme;
 mod vault;
@@ -35,7 +36,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
     Root, Theme, ThemeMode,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, TextareaState},
 };
 use i18n::{Catalog, LangPref};
 use links::PathMapping;
@@ -61,7 +62,7 @@ struct DragGhost {
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .font_family("Roboto")
+            .font_family("Cantarell")
             .px_3()
             .py_2()
             .rounded_xl()
@@ -176,17 +177,18 @@ fn parse_monthly_weekdays_input(raw: &str) -> Result<Vec<V>, ()> {
     Ok(out)
 }
 
-fn format_reminder_mins(mins: u64) -> String {
-    if mins == 0 {
-        return "0m".into();
+enum LastUndo {
+    Single(Undo),
+    Today(reschedule::Batch),
+}
+
+impl LastUndo {
+    fn title(&self) -> &str {
+        match self {
+            Self::Single(undo) => txt(&undo.previous, "title"),
+            Self::Today(batch) => &batch.title,
+        }
     }
-    if mins % 1440 == 0 {
-        return format!("{}d", mins / 1440);
-    }
-    if mins % 60 == 0 {
-        return format!("{}h", mins / 60);
-    }
-    format!("{mins}m")
 }
 
 struct Undo {
@@ -212,17 +214,12 @@ impl Undo {
         Some(result)
     }
 }
-struct TaskLayout {
-    ordered: Vec<(usize, usize, bool)>,
-    title_by_id: std::collections::HashMap<String, usize>,
-    child_counts: std::collections::HashMap<String, (usize, usize)>,
-    hidden_sub_counts: std::collections::HashMap<String, usize>,
-    has_children_set: HashSet<String>,
-    member_colors: std::collections::HashMap<(String, String), u32>,
-    is_flat_view: bool,
-    is_date_view: bool,
-    is_manual: bool,
-}
+mod detail;
+mod planner;
+mod settings;
+mod sidebar;
+use planner::TaskLayout;
+
 struct Hina {
     dark: bool,
     navigation: Navigation,
@@ -230,6 +227,10 @@ struct Hina {
     sidebar_menu: bool,
     resizing_detail: bool,
     detail_section: String,
+    detail_text: Option<[Entity<TextareaState>; 2]>,
+    detail_expanded: bool,
+    settings_section: String,
+    collapsed_groups: HashSet<String>,
     window_save: Option<Task<()>>,
     layout: Option<(String, std::rc::Rc<TaskLayout>)>,
     store: Store,
@@ -268,7 +269,7 @@ struct Hina {
     inputs: Vec<Entity<InputState>>,
     message: String,
     info_banner: String,
-    last_undo: Option<Undo>,
+    last_undo: Option<LastUndo>,
     local_migration_dismissed: bool,
     busy: bool,
     caldav_busy: bool,
@@ -338,7 +339,10 @@ impl Hina {
                     .await;
                 if this
                     .update(cx, |h, cx| {
-                        if notifications::reminders(std::sync::Arc::make_mut(&mut h.state)) {
+                        if notifications::reminders(
+                            std::sync::Arc::make_mut(&mut h.state),
+                            &h.local_cfg,
+                        ) {
                             h.store.save(&h.state);
                         }
                         if h.screen == "list" {
@@ -497,6 +501,7 @@ impl Hina {
         )
         .detach();
         let focus_handle = cx.focus_handle();
+        focus_handle.focus(win, cx);
 
         let initial_user_color = state["preferences"]["userColor"]
             .as_str()
@@ -509,6 +514,10 @@ impl Hina {
             sidebar_menu: false,
             resizing_detail: false,
             detail_section: String::new(),
+            detail_text: None,
+            detail_expanded: false,
+            settings_section: String::new(),
+            collapsed_groups: HashSet::new(),
             window_save: None,
             layout: None,
             local_count: if state["id"] == "local" {
@@ -611,14 +620,26 @@ impl Hina {
             Some(win),
             cx,
         );
+        Theme::set_scrollbar_mode(gpui_component::scroll::ScrollbarMode::Always, cx);
         let theme = Theme::global_mut(cx);
-        theme.font_family = "Roboto".into();
-        theme.font_size = px(17.);
+        theme.font_family = "Cantarell".into();
+        theme.font_size = px(16.);
         dark
     }
 
     fn pal(&self) -> Palette {
-        if self.dark { theme::DARK } else { theme::LIGHT }
+        if self.dark && self.view == "today" {
+            Palette {
+                sidebar_bg: 0x15161b,
+                main_bg: 0x0b0b11,
+                card_bg: 0x1c1c22,
+                ..theme::DARK
+            }
+        } else if self.dark {
+            theme::DARK
+        } else {
+            theme::LIGHT
+        }
     }
 
     fn t(&self, id: u32) -> &str {
@@ -646,12 +667,14 @@ impl Hina {
         self.draft = V::Null;
         self.preview = None;
         self.selected_task_id = None;
+        self.detail_text = None;
         self.token_project_ids.clear();
         self.wh_project_ids.clear();
         self.search.clear();
         self.search_open = false;
         self.reparent_query.clear();
         self.collapsed_projects.clear();
+        self.collapsed_groups.clear();
         self.collapsed_tasks.clear();
         self.expanded_date_tasks.clear();
         self.show_all_subtasks_tasks.clear();
@@ -690,6 +713,7 @@ impl Hina {
     }
 
     fn fields(&mut self, values: &[(&str, &str, bool)], win: &mut Window, cx: &mut Context<Self>) {
+        self.detail_text = None;
         self.inputs = values
             .iter()
             .map(|(name, value, secret)| {
@@ -704,6 +728,11 @@ impl Hina {
     }
 
     fn field(&self, i: usize, cx: &App) -> String {
+        if let Some(fields) = &self.detail_text
+            && matches!(i, 0 | 3)
+        {
+            return fields[usize::from(i == 3)].read(cx).value().to_string();
+        }
         self.inputs
             .get(i)
             .map(|inp| inp.read(cx).value().to_string())
@@ -728,12 +757,18 @@ impl Hina {
     }
 
     fn open_new_task(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        self.open_task_in(None, win, cx)
+    }
+
+    fn open_task_in(&mut self, target: Option<&str>, win: &mut Window, cx: &mut Context<Self>) {
         let d = match self.view.as_str() {
             "today" => day(0),
             "tomorrow" | "next" => day(1),
             _ => String::new(),
         };
-        let project = if rows(&self.state, "projects")
+        let project = if let Some(id) = target {
+            id.to_owned()
+        } else if rows(&self.state, "projects")
             .iter()
             .any(|p| p["id"] == self.view)
         {
@@ -752,6 +787,9 @@ impl Hina {
             "day": d,
             "sortOrder": format!("{:016x}", chrono::Utc::now().timestamp_millis())
         });
+        if !self.local_cfg.timezone.is_empty() {
+            task["zone"] = json!(self.local_cfg.timezone);
+        }
         if let Some(tag) = self.view.strip_prefix("tag:") {
             task["tags"] = json!(tag);
         }
@@ -828,7 +866,7 @@ impl Hina {
                                 updated = reconcile((*h.state).clone(), &reply, 0, 0);
                             }
                             updated["lastEvent"] = h.state["lastEvent"].clone();
-                            notifications::events(&mut updated, &reply, ru);
+                            notifications::events(&mut updated, &reply, ru, &h.local_cfg);
                             if let Some(c) = updated["preferences"]["userColor"].as_str() {
                                 h.user_color = c.to_owned();
                             }
@@ -939,92 +977,23 @@ impl Hina {
         if let Some(ri) = &self.reparent_input {
             ri.update(cx, |s, cx| s.set_value("", win, cx));
         }
-        let total = txt(&b, "offset").parse::<u32>().ok();
-        let r_days = total.map(|m| (m / 1440).to_string()).unwrap_or_default();
-        let r_hours = total
-            .map(|m| ((m % 1440) / 60).to_string())
-            .unwrap_or_default();
-        let r_mins = total.map(|m| (m % 60).to_string()).unwrap_or_default();
-        let rec_interval = b["recurrence"]["interval"]
-            .as_u64()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "1".into());
-        let rec_end = b["recurrence"]["endDate"].as_str().unwrap_or("").to_owned();
-        let rec_max = b["recurrence"]["maxCount"]
-            .as_u64()
-            .map(|n| n.to_string())
-            .unwrap_or_default();
-        let tags_str = task_tags(&b).join(", ");
-        let title_ph = self.t(223).to_owned();
-        let day_ph = self.t(30).to_owned();
-        let time_ph = self.t(31).to_owned();
-        let desc_ph = self.t(52).to_owned();
-        let tags_ph = self.t(57).to_owned();
-        let url_ph = self.t(58).to_owned();
-        let file_ph = self.t(59).to_owned();
-        let d_ph = self.t(36).to_owned();
-        let h_ph = self.t(37).to_owned();
-        let m_ph = self.t(38).to_owned();
-        let sub_ph = self.t(56).to_owned();
-        let img_ph = self.t(64).to_owned();
-        let cmt_ph = self.t(66).to_owned();
-        let int_ph = self.t(47).to_owned();
-        let end_ph = self.t(50).to_owned();
-        let max_ph = self.t(51).to_owned();
-        let mdays_ph = self.t(148).to_owned();
-        let mwds_ph = self.t(149).to_owned();
-        let zone_ph = self.t(178).to_owned();
-        let mdays_val = b["recurrence"]["monthlyDays"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(V::as_i64)
-                    .map(|n| n.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
-        let mwds_val = b["recurrence"]["monthlyWeekdays"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|o| Some(format!("{}{}", o["nth"].as_i64()?, txt(o, "weekday"))))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
-
-        self.fields(
-            &[
-                (&title_ph, txt(&b, "title"), false),      // 0
-                (&day_ph, txt(&b, "day"), false),          // 1
-                (&time_ph, txt(&b, "time"), false),        // 2
-                (&desc_ph, txt(&b, "description"), false), // 3
-                (&tags_ph, &tags_str, false),              // 4
-                (&url_ph, txt(&b, "url"), false),          // 5
-                (&file_ph, txt(&b, "fileUrl"), false),     // 6
-                (&d_ph, &r_days, false),                   // 7
-                (&h_ph, &r_hours, false),                  // 8
-                (&m_ph, &r_mins, false),                   // 9
-                (&sub_ph, "", false),                      // 10
-                (&img_ph, "", false),                      // 11
-                (&cmt_ph, "", false),                      // 12
-                (&int_ph, &rec_interval, false),           // 13
-                (&end_ph, &rec_end, false),                // 14
-                (&max_ph, &rec_max, false),                // 15
-                (&mdays_ph, &mdays_val, false),            // 16
-                (&mwds_ph, &mwds_val, false),              // 17
-                (&zone_ph, txt(&b, "zone"), false),        // 18
-            ],
-            win,
-            cx,
-        );
+        self.init_detail_fields(&b, win, cx);
+        if txt(&b, "title").is_empty()
+            && let Some(fields) = &self.detail_text
+        {
+            fields[0].read(cx).focus_handle(cx).focus(win, cx);
+        } else {
+            self.focus_handle.focus(win, cx);
+        }
+        self.detail_expanded = false;
         self.draft = b;
     }
 
     fn open_settings(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        self.settings_section.clear();
         self.screen = "settings".into();
         self.selected_task_id = None;
+        self.detail_text = None;
         self.seed = seed();
         self.show_seed = false;
         let host = self.state["host"].as_str().unwrap_or("https://").to_owned();
@@ -1047,6 +1016,8 @@ impl Hina {
         let s_wh_url = self.t(153).to_owned();
         let s_tok_days = self.t(173).to_owned();
         let s_regen_totp = self.t(75).to_owned();
+        let s_zone = self.t(217).to_owned();
+        let timezone = self.local_cfg.timezone.clone();
 
         self.fields(
             &[
@@ -1064,6 +1035,7 @@ impl Hina {
                 (&s_wh_url, "https://", false),  // 11 webhook url
                 (&s_tok_days, "90", false),      // 12 token TTL days
                 (&s_regen_totp, "", false),      // 13 TOTP for recovery code regen
+                (&s_zone, &timezone, false),
             ],
             win,
             cx,
@@ -1221,10 +1193,12 @@ impl Hina {
     }
 
     fn back(&mut self) {
+        self.resizing_detail = false;
         self.cancel_caldav();
         self.preview = None;
         self.screen = "list".into();
         self.selected_task_id = None;
+        self.detail_text = None;
         self.inputs.clear();
         self.seed.clear();
         self.message.clear();
@@ -1262,22 +1236,39 @@ impl Hina {
         let date_id = bound(&self.state, "date");
         let visible_done_projs: HashSet<&str> = rows(&self.state, "projects")
             .iter()
-            .filter(|p| p["shared"] == true || p["showCompleted"] == true)
+            .filter(|p| {
+                self.local_cfg.show_completed || p["shared"] == true || p["showCompleted"] == true
+            })
             .map(|p| txt(p, "id"))
             .collect();
+        let project_view = rows(&self.state, "projects")
+            .iter()
+            .any(|p| p["id"] == self.view && !is_hidden_project(&self.state, p));
+        let scope = if project_view {
+            let Some(t) = rows(&self.state, "tasks")
+                .iter()
+                .find(|t| t["id"] == dragged_id)
+            else {
+                return;
+            };
+            txt(t, "project")
+        } else {
+            &self.view
+        };
         let mut visible: Vec<&V> = rows(&self.state, "tasks")
             .iter()
             .filter(|t| {
-                matches_view_indexed(
-                    t,
-                    &self.view,
-                    &now,
-                    &next,
-                    &del_anc,
-                    &inbox_id,
-                    &date_id,
-                    &visible_done_projs,
-                )
+                (!self.navigation.inactive.contains(txt(t, "project")) || project_view)
+                    && matches_view_indexed(
+                        t,
+                        scope,
+                        &now,
+                        &next,
+                        &del_anc,
+                        &inbox_id,
+                        &date_id,
+                        &visible_done_projs,
+                    )
             })
             .collect();
         visible.sort_by(|a, b| {
@@ -1524,7 +1515,7 @@ impl Hina {
             b.as_object_mut().unwrap().remove("recurrence");
         }
 
-        if b["day"] != self.draft["day"] {
+        if txt(&b, "day") != txt(&self.original_task, "day") {
             b["anchorDay"] = V::Null;
         }
         let mut move_undo = None;
@@ -1609,7 +1600,7 @@ impl Hina {
             return;
         }
         if let Some(record) = move_undo {
-            self.last_undo = Some(record);
+            self.last_undo = Some(LastUndo::Single(record));
         }
         if self.quick_add_mode {
             let wait_online = self.session.is_some();
@@ -1660,6 +1651,9 @@ impl Hina {
                 self.field(2, cx),
             )
         });
+        let time_editor = (self.screen == "settings" && self.settings_section == "time")
+            .then(|| self.inputs.get(9).cloned())
+            .flatten();
         self.busy = true;
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1681,6 +1675,13 @@ impl Hina {
                 match res {
                     Err(e) => h.message = e,
                     Ok(reply) => {
+                        if time_editor.is_some()
+                            && h.screen == "settings"
+                            && h.settings_section == "time"
+                            && h.inputs.get(9) == time_editor.as_ref()
+                        {
+                            h.settings_section.clear();
+                        }
                         if h.screen == "edit_project"
                             && editing
                                 .as_ref()
@@ -1720,16 +1721,79 @@ impl Hina {
         .detach();
     }
 
+    fn finish_resize(&mut self, cx: &mut Context<Self>) {
+        self.resizing_detail = false;
+        self.resizing_sidebar = false;
+        self.store.save_local_settings(&self.local_cfg);
+        cx.notify();
+    }
+
     fn act(&mut self, a: &str, win: &mut Window, cx: &mut Context<Self>) {
         if a != "sidebar_menu" {
             self.sidebar_menu = false;
         }
         let (op, id) = a.split_once(':').unwrap_or((a, ""));
+        if matches!(
+            op,
+            "toggle_all_subtasks" | "toggle_task_collapse" | "toggle_task_show_all_subs"
+        ) {
+            self.layout = None;
+        }
         if !matches!(op, "toggle_sort_menu" | "toggle_project_menu") {
             self.sort_menu_open = false;
             self.project_menu_open = false;
         }
         match op {
+            "detail_expand" => self.detail_expanded = !self.detail_expanded,
+            "settings_section" => {
+                if self.settings_section == id {
+                    self.settings_section.clear()
+                } else {
+                    self.settings_section = id.to_owned()
+                }
+            }
+            "compact" | "show_completed" | "notifications" | "hide_notification_text" => {
+                let setting = match op {
+                    "compact" => &mut self.local_cfg.compact,
+                    "show_completed" => &mut self.local_cfg.show_completed,
+                    "notifications" => &mut self.local_cfg.notifications,
+                    _ => &mut self.local_cfg.hide_notification_text,
+                };
+                *setting = !*setting;
+                self.store.save_local_settings(&self.local_cfg);
+                if matches!(op, "compact" | "show_completed") {
+                    self.layout = None;
+                }
+            }
+            "timezone" => {
+                let zone = self.field(14, cx).trim().to_owned();
+                if zone.is_empty() || notifications::valid_zone(&zone) {
+                    self.local_cfg.timezone = zone;
+                    self.store.save_local_settings(&self.local_cfg);
+                    self.message.clear();
+                    self.settings_section.clear();
+                } else {
+                    self.message = format!("HINA-DESK13 {}", self.t(229));
+                }
+            }
+            "shared_project" if self.session.is_some() => {
+                self.act("project", win, cx);
+                self.draft["shareAfter"] = json!(true);
+            }
+            "section_menu" => {
+                if id != self.view {
+                    self.act(&format!("nav:{id}"), win, cx);
+                }
+                self.project_menu_open = true;
+            }
+            "toggle_group" => {
+                if !self.collapsed_groups.remove(id) {
+                    self.collapsed_groups.insert(id.to_owned());
+                }
+                self.layout = None;
+            }
+            "add_to" => self.open_task_in(Some(id), win, cx),
+            "reschedule_today" => self.reschedule_today(cx),
             "menu_settings" => self.act("settings", win, cx),
             "menu_project" => self.act("project", win, cx),
             "menu_trash" => self.act("nav:trash", win, cx),
@@ -1751,9 +1815,14 @@ impl Hina {
                 }
             }
             "nav" => {
+                self.focus_handle.focus(win, cx);
+                if f32::from(win.viewport_size().width) <= 700. {
+                    self.sidebar_hidden = true;
+                }
                 self.view = id.to_owned();
                 self.screen = "list".into();
                 self.selected_task_id = None;
+                self.detail_text = None;
                 self.search_open = false;
                 self.search.clear();
                 if let Some(si) = &self.search_input {
@@ -1767,6 +1836,12 @@ impl Hina {
                     self.back();
                 }
                 self.search_open = true;
+                if f32::from(win.viewport_size().width) <= 700. {
+                    self.sidebar_hidden = true;
+                }
+                if let Some(si) = &self.search_input {
+                    si.read(cx).focus_handle(cx).focus(win, cx);
+                }
             }
             "close_search" => {
                 self.search_open = false;
@@ -1789,17 +1864,29 @@ impl Hina {
                     self.collapsed_projects.insert(id.to_owned());
                 }
             }
-            "back" => self.back(),
+            "back" => {
+                self.back();
+                self.focus_handle.focus(win, cx);
+            }
+            "discard_detail" => {
+                self.back();
+                self.focus_handle.focus(win, cx);
+            }
             "close_detail" => {
+                if !self.leave_detail(cx) {
+                    return;
+                }
+                self.focus_handle.focus(win, cx);
+                self.resizing_detail = false;
                 self.selected_task_id = None;
+                self.detail_text = None;
                 self.preview = None;
                 self.inputs.clear();
             }
             "sync" => self.sync(cx),
             "settings" => {
-                self.search_open = false;
-                self.search.clear();
                 self.open_settings(win, cx);
+                self.focus_handle.focus(win, cx);
             }
             "toggle_seed" => self.show_seed = !self.show_seed,
             "theme" => {
@@ -2008,6 +2095,10 @@ impl Hina {
                 }
             }
             "move_proj_up" | "move_proj_down" => {
+                let target_shared = rows(&self.state, "projects")
+                    .iter()
+                    .find(|p| p["id"] == id)
+                    .is_some_and(|p| self.project_is_shared(p));
                 let target_parent = rows(&self.state, "projects")
                     .iter()
                     .find(|p| txt(p, "id") == id)
@@ -2020,6 +2111,7 @@ impl Hina {
                             && p["deleted"] != true
                             && p["archived"] != true
                             && txt(p, "parent") == target_parent
+                            && self.project_is_shared(p) == target_shared
                     })
                     .cloned()
                     .collect();
@@ -2146,7 +2238,7 @@ impl Hina {
                 }
             }
             "undo_last" => {
-                if self.last_undo.as_ref().is_some_and(|u| u.remote_repeat)
+                if matches!(&self.last_undo, Some(LastUndo::Single(u)) if u.remote_repeat)
                     && (self.busy || !rows(&self.state, "pending").is_empty())
                 {
                     self.message = if self.is_ru() {
@@ -2161,7 +2253,15 @@ impl Hina {
                     cx.notify();
                     return;
                 }
-                if let Some(undo) = self.last_undo.take() {
+                if let Some(action) = self.last_undo.take() {
+                    let undo = match action {
+                        LastUndo::Single(undo) => undo,
+                        LastUndo::Today(batch) => {
+                            self.undo_reschedule(batch, cx);
+                            cx.notify();
+                            return;
+                        }
+                    };
                     let Some(prev) = rows(&self.state, "tasks")
                         .iter()
                         .find(|t| t["id"] == undo.previous["id"])
@@ -2301,8 +2401,11 @@ impl Hina {
                     s["preferences"] = json!({});
                 }
                 s["preferences"]["defaultReminderTime"] = json!(def_time);
+                self.message.clear();
                 if self.state["id"] == "local" {
-                    self.save(s);
+                    if self.save(s) {
+                        self.settings_section.clear();
+                    }
                 } else {
                     self.confirmed(
                         vec![(
@@ -2757,6 +2860,7 @@ impl Hina {
                 self.cancel_caldav();
                 self.screen = "caldav".into();
                 self.selected_task_id = None;
+                self.detail_text = None;
                 self.message.clear();
                 let u_ph = self.t(123).to_owned();
                 let user_ph = self.t(124).to_owned();
@@ -2905,6 +3009,7 @@ impl Hina {
             "share" => {
                 self.screen = "share".into();
                 self.selected_task_id = None;
+                self.detail_text = None;
                 self.member_target_actor = None;
                 self.invite_color.clear();
                 let me = txt(&self.state, "login");
@@ -3062,6 +3167,7 @@ impl Hina {
             "project" | "subproject" => {
                 self.screen = op.into();
                 self.selected_task_id = None;
+                self.detail_text = None;
                 self.draft = json!({"icon": "📂", "color": "", "description": ""});
                 self.emoji_query.clear();
                 let name_ph = self.t(28).to_owned();
@@ -3085,6 +3191,7 @@ impl Hina {
                 {
                     self.screen = "edit_project".into();
                     self.selected_task_id = None;
+                    self.detail_text = None;
                     let cur_name = txt(&p, "name").to_owned();
                     let cur_desc = txt(&p, "description").to_owned();
                     self.draft = p;
@@ -3206,7 +3313,12 @@ impl Hina {
                         if self.screen == "subproject" {
                             p["parent"] = json!(self.view);
                         }
-                        self.apply_and_sync(p, true, true, cx);
+                        let share = self.draft["shareAfter"] == true;
+                        let pid = txt(&p, "id").to_owned();
+                        if self.apply_and_sync(p, true, true, cx) && share {
+                            self.view = pid;
+                            self.act("share", win, cx);
+                        }
                     }
                 }
             }
@@ -3243,7 +3355,7 @@ impl Hina {
                     };
                     let was_selected = self.selected_task_id.as_deref() == Some(id);
                     if self.apply_and_sync(t, false, was_selected, cx) {
-                        self.last_undo = Some(undo);
+                        self.last_undo = Some(LastUndo::Single(undo));
                     }
                 }
             }
@@ -3428,6 +3540,9 @@ impl Hina {
                 }
             }
             "openchild" => {
+                if !self.leave_detail(cx) {
+                    return;
+                }
                 if let Some(child_orig) = rows(&self.state, "tasks")
                     .iter()
                     .find(|t| txt(t, "id") == id)
@@ -3436,7 +3551,13 @@ impl Hina {
                     self.open_task_detail(child_orig, win, cx);
                 }
             }
-            "save" | "save_footer" => self.save_detail(cx),
+            "save" | "save_footer" => {
+                if txt(&self.original_task, "title").is_empty() {
+                    self.save_detail(cx)
+                } else if self.leave_detail(cx) {
+                    self.back()
+                }
+            }
             _ => (),
         }
         cx.notify();
@@ -3509,9 +3630,8 @@ impl Hina {
         div()
             .id(SharedString::from(k.clone()))
             .flex_shrink_0()
-            .w(px(36.))
-            .h(px(36.))
-            .rounded_full()
+            .size(px(34.))
+            .rounded(px(7.))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -3519,1907 +3639,6 @@ impl Hina {
             .hover(move |x| x.bg(rgb(pal.card_hover)))
             .child(icons::icon(icon_path, size_px, color))
             .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)))
-    }
-
-    fn drawer_row(
-        &self,
-        key: &str,
-        selected: bool,
-        badge: Option<usize>,
-        indent: bool,
-        pal: Palette,
-        cx: &Context<Self>,
-        content: Div,
-    ) -> impl IntoElement {
-        let k = key.to_string();
-        let mut el = div()
-            .id(SharedString::from(k.clone()))
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .rounded(px(10.))
-            .cursor_pointer()
-            .pl(px(if indent { 23. } else { 5. }))
-            .pr(px(10.))
-            .py(px(6.))
-            .flex_shrink_0()
-            .text_size(px(16.))
-            .when(selected, |d| {
-                d.bg(rgb(pal.active_bg))
-                    .text_color(rgb(pal.accent))
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(!selected, |d| {
-                d.text_color(rgb(pal.ink))
-                    .font_weight(FontWeight::NORMAL)
-                    .hover(move |x| x.bg(rgb(pal.card_hover)))
-            })
-            .child(content.flex_1().min_w_0())
-            .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
-        if let Some(cnt) = badge.filter(|n| *n > 0) {
-            el = el.child(
-                div()
-                    .ml_2()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(rgb(if selected { pal.accent } else { pal.muted }))
-                    .child(cnt.to_string()),
-            );
-        }
-        el
-    }
-
-    fn render_sidebar(&self, pal: Palette, width: f32, cx: &Context<Self>) -> Div {
-        let online = self.session.is_some();
-        let pending_count = rows(&self.state, "pending").len();
-        let nav_cnt_for = |k: &str| self.navigation.counts.get(k).copied().unwrap_or_default();
-        let header = row()
-            .h(px(48.))
-            .flex_shrink_0()
-            .justify_end()
-            .gap_1()
-            .child(self.icon_btn("open_search", "icons/search.svg", 18., pal.ink, pal, cx))
-            .child(self.icon_btn("sidebar_menu", "icons/menu.svg", 18., pal.ink, pal, cx));
-        let mut menu = column()
-            .id("navigation")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .gap_0()
-            .pb_4();
-        let tiles = [
-            ("inbox", 2, "icons/inbox.svg", 0x287bdc, 0xd6e2f0, 0x222e3c),
-            ("today", 3, "icons/star.svg", 0x119653, 0xd6ede0, 0x22392c),
-            (
-                "next",
-                5,
-                "icons/calendar.svg",
-                0xa13bc5,
-                0xe4d8e8,
-                0x302434,
-            ),
-            (
-                "recurring",
-                209,
-                "icons/repeat.svg",
-                0xe33039,
-                0xf2d6d7,
-                0x3e2223,
-            ),
-            ("tags", 214, "icons/tag.svg", 0x9b6239, 0xe7ded8, 0x332b27),
-            (
-                "completed",
-                7,
-                "icons/done.svg",
-                0xd96d00,
-                0xf4e0ce,
-                0x402c1a,
-            ),
-        ];
-        for pair in tiles.chunks(2) {
-            let mut line = row().w_full().mb(px(9.)).flex_shrink_0().gap(px(9.));
-            for &(k, label, icon, color, light, dark) in pair {
-                let active = self.screen == "list"
-                    && (self.view == k || (k == "tags" && self.view.starts_with("tag:")));
-                let count = if k == "tags" {
-                    self.navigation.tags.len()
-                } else {
-                    nav_cnt_for(k)
-                };
-                let color = if self.dark {
-                    match k {
-                        "today" => 0x34db83,
-                        "tags" => 0xdaa371,
-                        "completed" => 0xff9838,
-                        "next" => 0xcd82ef,
-                        "recurring" => 0xff6266,
-                        _ => 0x58a1f4,
-                    }
-                } else {
-                    color
-                };
-                let action = if k == "tags" {
-                    "labels".to_owned()
-                } else {
-                    format!("nav:{k}")
-                };
-                let bg = if self.dark { dark } else { light };
-                line = line.child(
-                    column()
-                        .id(SharedString::from(format!("tile:{k}")))
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(61.))
-                        .justify_center()
-                        .gap_0()
-                        .rounded(px(10.))
-                        .px(px(if width < 280. { 6. } else { 10. }))
-                        .cursor_pointer()
-                        .bg(rgb(bg))
-                        .border_2()
-                        .border_color(rgb(if active { color } else { bg }))
-                        .hover(move |d| d.border_color(rgb(color)))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(color))
-                        .child(
-                            row()
-                                .justify_between()
-                                .text_size(px(15.))
-                                .child(icons::icon(icon, 17., color))
-                                .when(count > 0, |r| r.child(count.to_string())),
-                        )
-                        .child(
-                            row()
-                                .text_size(px(16.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(self.t(label).to_owned()),
-                                )
-                                .when(k == "today" && self.navigation.late, |r| {
-                                    r.child(div().size(px(9.)).rounded_full().bg(rgb(0xff6357)))
-                                }),
-                        )
-                        .on_click(cx.listener(move |h, _, w, cx| h.act(&action, w, cx))),
-                );
-            }
-            menu = menu.child(line);
-        }
-        menu = menu.child(
-            div()
-                .text_size(px(16.))
-                .font_weight(FontWeight::BOLD)
-                .my_1()
-                .pl_1()
-                .child(self.t(212).to_owned()),
-        );
-        for (k, label, ic) in [
-            ("nav:tomorrow", 4, "icons/calendar.svg"),
-            ("settings", 13, "icons/settings.svg"),
-        ] {
-            let sel = if k == "settings" {
-                self.screen == "settings"
-            } else {
-                self.screen == "list" && self.view == "tomorrow"
-            };
-            menu = menu.child(
-                self.drawer_row(
-                    k,
-                    sel,
-                    (label == 4).then(|| nav_cnt_for("tomorrow")),
-                    false,
-                    pal,
-                    cx,
-                    row()
-                        .child(icons::icon(ic, 17., pal.ink))
-                        .child(self.t(label).to_owned()),
-                ),
-            );
-        }
-
-        // Projects section (collapsible, persisted; refresh + pending badge + '+' right-aligned in header color)
-        let mut proj_hdr = row()
-            .flex_shrink_0()
-            .w_full()
-            .pl(px(6.))
-            .pr(px(2.))
-            .py(px(2.))
-            .gap(px(4.))
-            .child(
-                div()
-                    .id("toggle-projects-section")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .flex_1()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(pal.ink))
-                    .child(if self.local_cfg.projects_open {
-                        "▾"
-                    } else {
-                        "▸"
-                    })
-                    .child(self.t(213).to_owned())
-                    .on_click(cx.listener(|h, _, w, cx| h.act("toggle_projects_section", w, cx))),
-            );
-        if online && pending_count > 0 {
-            proj_hdr = proj_hdr.child(
-                div()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(pal.ink))
-                    .child(pending_count.to_string()),
-            );
-        }
-        proj_hdr = proj_hdr
-            .child(self.icon_btn("sync", "icons/refresh.svg", 18., pal.ink, pal, cx))
-            .child(self.icon_btn("project", "icons/plus.svg", 18., pal.ink, pal, cx));
-
-        menu = menu
-            .child(div().my(px(6.)).h(px(1.)).w_full().bg(rgb(pal.border)))
-            .child(proj_hdr);
-
-        let all_projects: Vec<&V> = rows(&self.state, "projects")
-            .iter()
-            .filter(|p| {
-                !is_hidden_project(&self.state, p) && p["deleted"] != true && p["archived"] != true
-            })
-            .collect();
-        let archived_projects: Vec<&V> = rows(&self.state, "projects")
-            .iter()
-            .filter(|p| {
-                !is_hidden_project(&self.state, p) && p["deleted"] != true && p["archived"] == true
-            })
-            .collect();
-        if self.local_cfg.projects_open {
-            for (p, depth, has_children) in
-                navigation::project_tree(&all_projects, &self.collapsed_projects)
-            {
-                let pid = txt(p, "id");
-                let collapsed = self.collapsed_projects.contains(pid);
-                let cnt = nav_cnt_for(pid);
-                let is_sel = self.screen == "list" && self.view == pid;
-
-                let mut label_row = row().gap(px(6.)).pl(px(depth.min(4) as f32 * 15.));
-                if has_children {
-                    let ck = format!("toggle_collapse:{pid}");
-                    label_row = label_row.child(
-                        div()
-                            .id(SharedString::from(ck.clone()))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .text_color(rgb(pal.muted))
-                            .child(if collapsed { "▸" } else { "▾" })
-                            .on_click(cx.listener(move |h, _, w, cx| h.act(&ck, w, cx))),
-                    );
-                }
-                if let Some(c) = theme::parse_hex_color(txt(p, "color")) {
-                    label_row = label_row.child(
-                        div()
-                            .size(px(15.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(rgb(c))
-                            .p(px(2.))
-                            .child(div().size_full().rounded_full().bg(rgb(c))),
-                    );
-                }
-                let picon = txt(p, "icon");
-                if !picon.is_empty() {
-                    label_row = label_row.child(emoji_span(picon.to_owned(), 15.));
-                }
-                let pup = format!("move_proj_up:{pid}");
-                let pdn = format!("move_proj_down:{pid}");
-                label_row = label_row
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(txt(p, "name").to_owned()),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(pup.clone()))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child("↑")
-                            .on_click(cx.listener(move |h, _, w, cx| h.act(&pup, w, cx))),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(pdn.clone()))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child("↓")
-                            .on_click(cx.listener(move |h, _, w, cx| h.act(&pdn, w, cx))),
-                    );
-
-                menu = menu.child(self.drawer_row(
-                    &format!("nav:{pid}"),
-                    is_sel,
-                    Some(cnt),
-                    false,
-                    pal,
-                    cx,
-                    label_row,
-                ));
-            }
-
-            if !archived_projects.is_empty() {
-                menu = menu.child(
-                    self.drawer_row(
-                        "toggle_archived_section",
-                        false,
-                        Some(archived_projects.len()),
-                        false,
-                        pal,
-                        cx,
-                        row()
-                            .gap(px(6.))
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(pal.muted))
-                            .child(if self.archived_open { "▾" } else { "▸" })
-                            .child(self.t(140).to_owned()),
-                    ),
-                );
-                if self.archived_open {
-                    for ap in archived_projects {
-                        let aid = txt(ap, "id");
-                        let acnt = nav_cnt_for(aid);
-                        let a_sel = self.screen == "list" && self.view == aid;
-                        let mut a_row = row().gap(px(6.));
-                        let aicon = txt(ap, "icon");
-                        if !aicon.is_empty() {
-                            a_row = a_row.child(emoji_span(aicon.to_owned(), 14.));
-                        }
-                        a_row = a_row.child(txt(ap, "name").to_owned());
-                        menu = menu.child(self.drawer_row(
-                            &format!("nav:{aid}"),
-                            a_sel,
-                            Some(acnt),
-                            true,
-                            pal,
-                            cx,
-                            a_row,
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Tags section (collapsible, default collapsed, persisted)
-        let tag_counts = &self.navigation.tags;
-        if !tag_counts.is_empty() {
-            menu = menu
-                .child(div().my(px(6.)).h(px(1.)).w_full().bg(rgb(pal.border)))
-                .child(
-                    div()
-                        .id("toggle-tags-section")
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .px(px(6.))
-                        .py(px(4.))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.ink))
-                        .child(if self.local_cfg.tags_open {
-                            "▾"
-                        } else {
-                            "▸"
-                        })
-                        .child(self.t(11).to_owned())
-                        .on_click(cx.listener(|h, _, w, cx| h.act("toggle_tags_section", w, cx))),
-                );
-            if self.local_cfg.tags_open {
-                for (tg, cnt) in tag_counts {
-                    let key = format!("tag:{tg}");
-                    let is_sel = self.screen == "list" && self.view == key;
-                    menu = menu.child(self.drawer_row(
-                        &format!("nav:{key}"),
-                        is_sel,
-                        Some(*cnt),
-                        false,
-                        pal,
-                        cx,
-                        div().truncate().child(format!("#{tg}")),
-                    ));
-                }
-            }
-        }
-
-        menu = menu
-            .child(div().my_2().h(px(1.)).bg(rgb(pal.border)))
-            .child(
-                self.drawer_row(
-                    "nav:trash",
-                    self.view == "trash",
-                    Some(nav_cnt_for("trash")),
-                    false,
-                    pal,
-                    cx,
-                    row()
-                        .child(icons::icon("icons/trash.svg", 17., pal.muted))
-                        .child(self.t(8).to_owned()),
-                ),
-            );
-        column()
-            .relative()
-            .w(px(width))
-            .h_full()
-            .flex_shrink_0()
-            .px(px(13.))
-            .gap_1()
-            .bg(rgb(pal.sidebar_bg))
-            .child(header)
-            .child(menu)
-            .when(self.sidebar_menu, |el| {
-                el.child(
-                    column()
-                        .absolute()
-                        .top(px(43.))
-                        .right_2()
-                        .p_2()
-                        .gap_1()
-                        .rounded_xl()
-                        .bg(rgb(pal.card_bg))
-                        .shadow_lg()
-                        .border_1()
-                        .border_color(rgb(pal.border))
-                        .child(self.btn("menu_settings", self.t(13).to_owned(), false, pal, cx))
-                        .child(self.btn("menu_project", self.t(12).to_owned(), false, pal, cx))
-                        .child(self.btn("menu_trash", self.t(8).to_owned(), false, pal, cx)),
-                )
-            })
-    }
-
-    fn property(
-        &self,
-        key: &'static str,
-        label: u32,
-        value: String,
-        icon: &'static str,
-        pal: Palette,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let active = self.detail_section == key;
-        row()
-            .id(SharedString::from(format!("property:{key}")))
-            .flex_1()
-            .min_w_0()
-            .h(px(52.))
-            .px_2()
-            .rounded(px(11.))
-            .gap(px(7.))
-            .bg(rgb(if active { pal.active_bg } else { pal.card_bg }))
-            .border_1()
-            .border_color(rgb(if active { pal.accent } else { pal.border }))
-            .cursor_pointer()
-            .hover(move |d| d.bg(rgb(pal.card_hover)))
-            .child(icons::icon(
-                icon,
-                17.,
-                if active { pal.accent } else { pal.ink },
-            ))
-            .child(
-                column()
-                    .gap_0()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(rgb(pal.muted))
-                            .text_size(px(13.))
-                            .child(self.t(label).to_owned()),
-                    )
-                    .child(div().truncate().text_size(px(15.)).child(value)),
-            )
-            .on_click(
-                cx.listener(move |h, _, w, cx| h.act(&format!("detail_section:{key}"), w, cx)),
-            )
-    }
-    fn render_detail_pane(&self, pal: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        let mut pane = column()
-            .id("detail-pane")
-            .min_h_0()
-            .h_full()
-            .flex_shrink_0()
-            .overflow_y_scroll()
-            .p_4()
-            .gap_3()
-            .border_l_1()
-            .border_color(rgb(pal.border))
-            .bg(rgb(pal.detail_bg));
-
-        let section = self.detail_section.as_str();
-        let prop = |key, label, value, icon| self.property(key, label, value, icon, pal, cx);
-        let or_default = |v: String, id| {
-            if v.trim().is_empty() {
-                self.t(id).to_owned()
-            } else {
-                v
-            }
-        };
-        let project_name = self.nav_parts(txt(&self.draft, "project")).1;
-        let frequency = match txt(&self.draft["recurrence"], "freq") {
-            "" => txt(&self.draft, "repeat"),
-            v => v,
-        };
-        let freq_label = if self.draft["daily"] != true {
-            40
-        } else {
-            match frequency {
-                "weekly" => 42,
-                "monthly" => 43,
-                "yearly" => 44,
-                _ => 41,
-            }
-        };
-        let mut reminders = rows(&self.draft, "reminders")
-            .iter()
-            .filter_map(V::as_u64)
-            .map(format_reminder_mins)
-            .collect::<Vec<_>>();
-        if reminders.is_empty()
-            && let Ok(v) = txt(&self.draft, "offset").parse()
-        {
-            reminders.push(format_reminder_mins(v))
-        }
-        pane = pane
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .child(self.icon_btn("close_detail", "icons/back.svg", 18., pal.ink, pal, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(16.))
-                            .child(or_default(project_name.clone(), 27)),
-                    )
-                    .child(self.btn("save", self.t(67).to_owned(), true, pal, cx)),
-            )
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(16.))
-                    .child(self.t(28).to_owned()),
-            );
-        if let Some(inp) = self.inputs.first() {
-            pane = pane.child(Input::new(inp));
-        }
-        pane = pane
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(16.))
-                    .child(self.t(215).to_owned()),
-            )
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .child(prop(
-                        "project",
-                        29,
-                        or_default(project_name, 2),
-                        "icons/folder.svg",
-                    ))
-                    .child(prop(
-                        "priority",
-                        33,
-                        format!("P{}", self.draft["priority"].as_u64().unwrap_or(4)),
-                        "icons/flag.svg",
-                    )),
-            )
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .child(prop(
-                        "date",
-                        216,
-                        or_default(format!("{} {}", self.field(1, cx), self.field(2, cx)), 220),
-                        "icons/calendar.svg",
-                    ))
-                    .child(prop(
-                        "remind",
-                        218,
-                        or_default(reminders.join(", "), 221),
-                        "icons/clock.svg",
-                    )),
-            )
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .child(prop(
-                        "tags",
-                        214,
-                        or_default(self.field(4, cx), 221),
-                        "icons/tag.svg",
-                    ))
-                    .child(prop(
-                        "repeat",
-                        39,
-                        self.t(freq_label).to_owned(),
-                        "icons/repeat.svg",
-                    )),
-            )
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .child(prop(
-                        "zone",
-                        217,
-                        or_default(self.field(18, cx), 221),
-                        "icons/globe.svg",
-                    ))
-                    .child(prop(
-                        "links",
-                        58,
-                        or_default(
-                            [self.field(5, cx), self.field(6, cx)]
-                                .join(" ")
-                                .trim()
-                                .to_owned(),
-                            221,
-                        ),
-                        "icons/panel.svg",
-                    )),
-            );
-        if section == "project" {
-            // Project picker
-            let mut proj_row = row().flex_wrap().gap_1();
-            for p in rows(&self.state, "projects") {
-                let pid = txt(p, "id");
-                let name = txt(p, "name");
-                let active = self.draft["project"] == pid;
-                let k = format!("pick:{pid}");
-                let (icon_opt, text_lbl) = if matches!(name, "date" | "inbox") {
-                    self.nav_parts(name)
-                } else {
-                    let ic = txt(p, "icon");
-                    ((!ic.is_empty()).then(|| ic.to_owned()), name.to_owned())
-                };
-                let mut chip = row()
-                    .max_w_full()
-                    .id(SharedString::from(k.clone()))
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .rounded_lg()
-                    .px_2p5()
-                    .py_1()
-                    .gap(px(5.))
-                    .text_sm()
-                    .border_1()
-                    .border_color(rgb(if active { pal.accent } else { pal.border }))
-                    .bg(rgb(if active { pal.active_bg } else { pal.card_bg }))
-                    .text_color(rgb(if active { pal.accent } else { pal.ink }))
-                    .hover(move |x| x.bg(rgb(pal.card_hover)))
-                    .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
-                if let Some(ic) = icon_opt {
-                    chip = chip.child(emoji_span(ic, 14.));
-                }
-                chip = chip.child(div().truncate().min_w_0().child(text_lbl));
-                proj_row = proj_row.child(chip);
-            }
-            pane = pane.child(proj_row);
-        }
-        if section == "date" {
-            // Date + Time + Quick dates
-            if self.inputs.len() > 2 {
-                pane = pane
-                    .child(
-                        row()
-                            .child(div().flex_1().child(Input::new(&self.inputs[1])))
-                            .child(div().w(px(144.)).child(Input::new(&self.inputs[2]))),
-                    )
-                    .child(
-                        row()
-                            .gap_1()
-                            .flex_wrap()
-                            .child(self.btn(
-                                "quick_day:today",
-                                self.t(3).to_owned(),
-                                false,
-                                pal,
-                                cx,
-                            ))
-                            .child(self.btn(
-                                "quick_day:tomorrow",
-                                self.t(4).to_owned(),
-                                false,
-                                pal,
-                                cx,
-                            ))
-                            .child(self.btn(
-                                "quick_day:clear",
-                                self.t(32).to_owned(),
-                                false,
-                                pal,
-                                cx,
-                            )),
-                    );
-            }
-        }
-        if section == "priority" {
-            // Priority P1-P4 + Task color swatches
-            let mut prios = row().gap_1();
-            for i in 1..=4 {
-                prios = prios.child(self.btn(
-                    &format!("priority:{i}"),
-                    format!("P{i}"),
-                    self.draft["priority"].as_i64().unwrap_or(4) == i,
-                    pal,
-                    cx,
-                ));
-            }
-            let mut swatches = row().flex_wrap().gap_1();
-            for hex in theme::COLOR_SWATCHES {
-                let active = txt(&self.draft, "color") == *hex;
-                let k = format!("task_color:{hex}");
-                let mut dot = div()
-                    .id(SharedString::from(k.clone()))
-                    .w(px(20.))
-                    .h(px(20.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .border_2()
-                    .border_color(rgb(if active { pal.ink } else { pal.border }))
-                    .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
-                if let Some(c) = theme::parse_hex_color(hex) {
-                    dot = dot.bg(rgb(c));
-                } else {
-                    dot = dot.bg(rgb(pal.card_bg));
-                }
-                swatches = swatches.child(dot);
-            }
-            pane = pane.child(prios).child(swatches);
-        }
-        if section == "zone" && self.inputs.len() > 18 {
-            pane = pane.child(Input::new(&self.inputs[18]));
-        }
-        let comp_at = txt(&self.draft, "completedAt");
-        let comp_cnt = self.draft["completedCount"].as_u64().unwrap_or(0);
-        if !comp_at.is_empty() || comp_cnt > 0 {
-            let mut info_parts = Vec::new();
-            if !comp_at.is_empty() {
-                info_parts.push(format!("{}: {}", self.t(179), comp_at));
-            }
-            if comp_cnt > 0 {
-                info_parts.push(format!("{}: {comp_cnt}", self.t(180)));
-            }
-            pane = pane.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(pal.muted))
-                    .child(info_parts.join(" · ")),
-            );
-        }
-
-        if section == "remind" {
-            // Reminders: list chips + Days / Hours / Minutes + Add button (up to 20)
-            if self.inputs.len() > 9 {
-                let rems: Vec<u64> = self.draft["reminders"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(V::as_u64).collect())
-                    .unwrap_or_else(|| {
-                        txt(&self.draft, "offset")
-                            .parse::<u64>()
-                            .ok()
-                            .into_iter()
-                            .collect()
-                    });
-                let mut rem_chips = row().flex_wrap().gap_1();
-                for m in rems {
-                    rem_chips = rem_chips.child(self.btn(
-                        &format!("del_reminder:{m}"),
-                        format!("{} ×", format_reminder_mins(m)),
-                        true,
-                        pal,
-                        cx,
-                    ));
-                }
-                pane = pane
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.t(35).to_owned()),
-                    )
-                    .child(rem_chips)
-                    .child(
-                        row()
-                            .child(div().flex_1().child(Input::new(&self.inputs[7])))
-                            .child(div().flex_1().child(Input::new(&self.inputs[8])))
-                            .child(div().flex_1().child(Input::new(&self.inputs[9])))
-                            .child(self.btn("add_reminder", "+", false, pal, cx)),
-                    );
-            }
-        }
-        if section == "repeat" {
-            // Full Recurrence editor
-            let active_freq = if self.draft["daily"] == true {
-                self.draft["recurrence"]["freq"]
-                    .as_str()
-                    .or_else(|| self.draft["repeat"].as_str())
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or("daily")
-            } else {
-                ""
-            };
-            let mut freqs = row().flex_wrap().gap_1();
-            for (period, lid) in [
-                ("", 40),
-                ("daily", 41),
-                ("weekly", 42),
-                ("monthly", 43),
-                ("yearly", 44),
-            ] {
-                freqs = freqs.child(self.btn(
-                    &format!("repeat:{period}"),
-                    self.t(lid).to_owned(),
-                    active_freq == period,
-                    pal,
-                    cx,
-                ));
-            }
-            pane = pane
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(pal.muted))
-                        .child(self.t(39).to_owned()),
-                )
-                .child(freqs);
-
-            if !active_freq.is_empty() {
-                let rec_mode = self.draft["recurrence"]["mode"]
-                    .as_str()
-                    .unwrap_or("scheduled");
-                pane = pane.child(
-                    row()
-                        .gap_1()
-                        .child(self.btn(
-                            "rec_mode:scheduled",
-                            self.t(45).to_owned(),
-                            rec_mode == "scheduled",
-                            pal,
-                            cx,
-                        ))
-                        .child(self.btn(
-                            "rec_mode:after_completion",
-                            self.t(46).to_owned(),
-                            rec_mode == "after_completion",
-                            pal,
-                            cx,
-                        )),
-                );
-                if active_freq == "weekly" {
-                    let selected_wds: Vec<&str> = self.draft["recurrence"]["byWeekday"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(V::as_str).collect())
-                        .unwrap_or_default();
-                    let mut wrow = row().flex_wrap().gap_1();
-                    for wd in WEEKDAYS {
-                        wrow = wrow.child(self.btn(
-                            &format!("rec_wd:{wd}"),
-                            *wd,
-                            selected_wds.contains(wd),
-                            pal,
-                            cx,
-                        ));
-                    }
-                    pane = pane.child(wrow);
-                }
-                if active_freq == "monthly" {
-                    let mm = self.draft["recurrence"]["monthlyMode"]
-                        .as_str()
-                        .unwrap_or("day_of_month");
-                    pane = pane.child(
-                        row()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(self.btn(
-                                "rec_monthly:day_of_month",
-                                self.t(49).to_owned(),
-                                mm == "day_of_month",
-                                pal,
-                                cx,
-                            ))
-                            .child(self.btn(
-                                "rec_monthly:last_day",
-                                self.t(48).to_owned(),
-                                mm == "last_day",
-                                pal,
-                                cx,
-                            ))
-                            .child(self.btn(
-                                "rec_monthly:nth_weekday",
-                                self.t(147).to_owned(),
-                                mm == "nth_weekday",
-                                pal,
-                                cx,
-                            )),
-                    );
-                    if mm == "nth_weekday" {
-                        let cur_nth = self.draft["recurrence"]["nth"].as_i64().unwrap_or(1);
-                        let cur_wd = self.draft["recurrence"]["weekday"].as_str().unwrap_or("MO");
-                        let mut n_row = row().flex_wrap().gap_1();
-                        for (n, lbl) in [(1, "1"), (2, "2"), (3, "3"), (4, "4"), (-1, self.t(169))]
-                        {
-                            n_row = n_row.child(self.btn(
-                                &format!("rec_nth:{n}"),
-                                lbl.to_owned(),
-                                cur_nth == n,
-                                pal,
-                                cx,
-                            ));
-                        }
-                        let mut w_row = row().flex_wrap().gap_1();
-                        for wd in WEEKDAYS {
-                            w_row = w_row.child(self.btn(
-                                &format!("rec_nth_wd:{wd}"),
-                                *wd,
-                                cur_wd == *wd,
-                                pal,
-                                cx,
-                            ));
-                        }
-                        pane = pane.child(n_row).child(w_row);
-                    }
-                }
-                if active_freq == "yearly" {
-                    let months: Vec<u64> = self.draft["recurrence"]["byMonth"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(V::as_u64).collect())
-                        .unwrap_or_default();
-                    let labels = if self.is_ru() {
-                        MONTH_SHORT_RU
-                    } else {
-                        MONTH_SHORT_EN
-                    };
-                    let mut m_row = row().flex_wrap().gap_1();
-                    for (idx, lbl) in labels.iter().enumerate() {
-                        let m_num = (idx + 1) as u64;
-                        m_row = m_row.child(self.btn(
-                            &format!("rec_bymonth:{m_num}"),
-                            (*lbl).to_owned(),
-                            months.contains(&m_num),
-                            pal,
-                            cx,
-                        ));
-                    }
-                    pane = pane
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(pal.muted))
-                                .child(self.t(150).to_owned()),
-                        )
-                        .child(m_row);
-                }
-                if matches!(active_freq, "monthly" | "yearly") && self.inputs.len() > 17 {
-                    pane = pane.child(
-                        row()
-                            .child(div().flex_1().child(Input::new(&self.inputs[16])))
-                            .child(div().flex_1().child(Input::new(&self.inputs[17]))),
-                    );
-                }
-                if self.inputs.len() > 15 {
-                    pane = pane.child(
-                        row()
-                            .child(div().w(px(80.)).child(Input::new(&self.inputs[13])))
-                            .child(div().flex_1().child(Input::new(&self.inputs[14])))
-                            .child(div().w(px(80.)).child(Input::new(&self.inputs[15]))),
-                    );
-                }
-            }
-        }
-        if section == "tags" && self.inputs.len() > 4 {
-            pane = pane.child(Input::new(&self.inputs[4]));
-        }
-        // Markdown description with Edit / Preview toggle
-        if self.inputs.len() > 3 {
-            pane = pane.child(
-                row()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.t(52).to_owned()),
-                    )
-                    .child(self.btn(
-                        "md_toggle",
-                        if self.md_preview {
-                            self.t(54).to_owned()
-                        } else {
-                            self.t(53).to_owned()
-                        },
-                        self.md_preview,
-                        pal,
-                        cx,
-                    )),
-            );
-            if self.md_preview {
-                let md_text = self.field(3, cx);
-                pane = pane.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(pal.card_bg))
-                        .child(markdown::render_markdown(&md_text, pal)),
-                );
-            } else {
-                pane = pane.child(Input::new(&self.inputs[3]));
-            }
-        }
-
-        // Tags + Web URL (clickable) + File/SMB/NFS link (clickable with path mapping)
-        if section == "links" && self.inputs.len() > 6 {
-            pane = pane
-                .child(
-                    row()
-                        .child(div().flex_1().child(Input::new(&self.inputs[5])))
-                        .child(self.btn("open_url", self.t(60).to_owned(), false, pal, cx)),
-                )
-                .child(
-                    row()
-                        .child(div().flex_1().child(Input::new(&self.inputs[6])))
-                        .child(self.btn("open_file", self.t(60).to_owned(), false, pal, cx)),
-                );
-        }
-
-        // Parent / reparent selector + Subtasks
-        let parent_id_str = txt(&self.draft, "parent").to_owned();
-        let my_id = txt(&self.draft, "id");
-        let my_proj = txt(&self.draft, "project");
-        let all_detail_tasks = rows(&self.state, "tasks");
-        let detail_children_map = &self.navigation.children;
-        if !parent_id_str.is_empty() {
-            if let Some(&idx) = self.navigation.positions.get(&parent_id_str) {
-                let par_title = txt(&all_detail_tasks[idx], "title");
-                pane = pane.child(self.btn(
-                    &format!("openchild:{parent_id_str}"),
-                    format!("← {par_title}"),
-                    false,
-                    pal,
-                    cx,
-                ));
-            }
-        }
-        let rq = &self.reparent_query;
-        let show_parent_picker = self.detail_parent_picker_open || !rq.is_empty();
-        pane = pane.child(self.btn(
-            "toggle_detail_parent_picker",
-            self.t(207).to_owned(),
-            show_parent_picker,
-            pal,
-            cx,
-        ));
-        if show_parent_picker {
-            let mut my_descs: HashSet<&str> = HashSet::new();
-            if !my_id.is_empty() {
-                let mut stack = vec![my_id];
-                while let Some(cur) = stack.pop() {
-                    if let Some(ch) = detail_children_map.get(cur) {
-                        for &i in ch {
-                            let cid = txt(&all_detail_tasks[i], "id");
-                            if my_descs.insert(cid) {
-                                stack.push(cid);
-                            }
-                        }
-                    }
-                }
-            }
-            let reparent_candidates: Vec<&V> = all_detail_tasks
-                .iter()
-                .filter(|t| {
-                    let cid = txt(t, "id");
-                    t["deleted"] != true
-                        && cid != my_id
-                        && !my_descs.contains(cid)
-                        && (rq.is_empty() || txt(t, "title").to_lowercase().contains(rq))
-                })
-                .take(30)
-                .collect();
-            let mut pr = row().flex_wrap().gap_1().child(self.btn(
-                "reparent:",
-                self.t(146).to_owned(),
-                parent_id_str.is_empty(),
-                pal,
-                cx,
-            ));
-            for cand in reparent_candidates {
-                let cid = txt(cand, "id");
-                let cproj = txt(cand, "project");
-                let ctitle: String = txt(cand, "title").chars().take(18).collect();
-                let label = if cproj != my_proj {
-                    let (_, pn) = self.nav_parts(cproj);
-                    format!("{ctitle} · {}", pn.chars().take(10).collect::<String>())
-                } else {
-                    ctitle
-                };
-                pr = pr.child(self.btn(
-                    &format!("reparent:{cid}"),
-                    label,
-                    parent_id_str == cid,
-                    pal,
-                    cx,
-                ));
-            }
-            if let Some(ri) = &self.reparent_input {
-                pane = pane.child(Input::new(ri));
-            }
-            pane = pane.child(pr);
-        }
-        let mut detail_kids: Vec<_> = detail_children_map
-            .get(my_id)
-            .into_iter()
-            .flatten()
-            .map(|&i| &all_detail_tasks[i])
-            .collect();
-        detail_kids.sort_by(|a, b| {
-            txt(a, "sortOrder")
-                .cmp(txt(b, "sortOrder"))
-                .then_with(|| txt(a, "day").cmp(txt(b, "day")))
-                .then_with(|| txt(a, "title").cmp(txt(b, "title")))
-        });
-        pane = pane.child(self.btn(
-            "toggle_detail_subtasks",
-            format!(
-                "{} ({})",
-                if self.detail_subtasks_open {
-                    self.t(208)
-                } else {
-                    self.t(204)
-                },
-                detail_kids.len()
-            ),
-            self.detail_subtasks_open,
-            pal,
-            cx,
-        ));
-        if self.detail_subtasks_open {
-            for item in detail_kids {
-                let sid = txt(item, "id");
-                let done = item["done"] == true;
-                let day_badge = if txt(item, "day").is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {}", txt(item, "day"))
-                };
-                pane = pane.child(
-                    row()
-                        .child(self.btn(
-                            &format!("child:{sid}"),
-                            if done { "☑" } else { "☐" },
-                            done,
-                            pal,
-                            cx,
-                        ))
-                        .child(div().flex_1().child(self.btn(
-                            &format!("openchild:{sid}"),
-                            format!("{}{day_badge}", txt(item, "title")),
-                            false,
-                            pal,
-                            cx,
-                        )))
-                        .child(self.btn(&format!("dropchild:{sid}"), "×", false, pal, cx)),
-                );
-            }
-            if self.inputs.len() > 10 {
-                pane = pane.child(Input::new(&self.inputs[10]));
-            }
-        }
-
-        // Images (+ File, Paste from clipboard, HTTPS URL, preview)
-        pane = pane
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(pal.muted))
-                    .child(self.t(61).to_owned()),
-            )
-            .child(
-                row()
-                    .child(self.btn("photos", self.t(62).to_owned(), false, pal, cx))
-                    .child(self.btn("paste_photo", self.t(63).to_owned(), false, pal, cx)),
-            );
-        if self.inputs.len() > 11 {
-            pane = pane.child(Input::new(&self.inputs[11]));
-        }
-        for (n, item) in rows(&self.draft, "images").iter().enumerate() {
-            let mut line = row();
-            if let Some(url) = item["url"].as_str() {
-                line = line.child(div().flex_1().text_xs().child(url.to_owned()));
-            } else {
-                line = line.child(self.btn(
-                    &format!("viewphoto:{n}"),
-                    format!("{} #{}", self.t(53), n + 1),
-                    false,
-                    pal,
-                    cx,
-                ));
-            }
-            pane =
-                pane.child(line.child(self.btn(&format!("removephoto:{n}"), "×", false, pal, cx)));
-        }
-        if let Some(image) = &self.preview {
-            pane = pane.child(
-                img(image.clone())
-                    .w(px(340.))
-                    .h(px(220.))
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
-
-        // Comments thread
-        pane = pane.child(
-            div()
-                .text_xs()
-                .text_color(rgb(pal.muted))
-                .child(self.t(65).to_owned()),
-        );
-        for c in rows(&self.draft, "comments") {
-            pane = pane.child(
-                column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(pal.card_bg))
-                    .gap_0p5()
-                    .child(div().text_xs().text_color(rgb(pal.muted)).child(format!(
-                        "{} · {}",
-                        txt(c, "author"),
-                        txt(c, "created")
-                    )))
-                    .child(div().text_sm().child(txt(c, "text").to_owned())),
-            );
-        }
-        if self.inputs.len() > 12 {
-            pane = pane.child(Input::new(&self.inputs[12]));
-        }
-
-        // Actions
-        let tid = txt(&self.draft, "id").to_owned();
-        let trashed = self.draft["deleted"] == true;
-        pane.child(
-            row()
-                .mt_2()
-                .child(self.btn("save_footer", self.t(67).to_owned(), true, pal, cx))
-                .child(self.btn(
-                    &format!("trash:{tid}"),
-                    if trashed {
-                        self.t(68).to_owned()
-                    } else {
-                        self.t(69).to_owned()
-                    },
-                    false,
-                    pal,
-                    cx,
-                )),
-        )
-    }
-
-    fn render_settings(&self, pal: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        let mut view = column()
-            .max_w(px(760.))
-            .w_full()
-            .mx_auto()
-            .min_h_0()
-            .id("settings")
-            .flex_1()
-            .overflow_y_scroll()
-            .gap_3()
-            .pb_6();
-
-        // Appearance & Language
-        view = view.child(
-            column()
-                .p_4()
-                .rounded_xl()
-                .bg(rgb(pal.card_bg))
-                .border_1()
-                .border_color(rgb(pal.border))
-                .gap_3()
-                .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .child(self.t(88).to_owned()),
-                )
-                .child(
-                    row()
-                        .flex_wrap()
-                        .child(div().w(px(120.)).text_sm().child(self.t(89).to_owned()))
-                        .child(self.btn(
-                            "theme:auto",
-                            self.t(90).to_owned(),
-                            self.local_cfg.theme == "auto",
-                            pal,
-                            cx,
-                        ))
-                        .child(self.btn(
-                            "theme:light",
-                            self.t(91).to_owned(),
-                            self.local_cfg.theme == "light",
-                            pal,
-                            cx,
-                        ))
-                        .child(self.btn(
-                            "theme:dark",
-                            self.t(92).to_owned(),
-                            self.local_cfg.theme == "dark",
-                            pal,
-                            cx,
-                        )),
-                )
-                .child(
-                    row()
-                        .flex_wrap()
-                        .child(div().w(px(120.)).text_sm().child(self.t(93).to_owned()))
-                        .child(self.btn(
-                            "lang:auto",
-                            self.t(94).to_owned(),
-                            self.local_cfg.language == "auto",
-                            pal,
-                            cx,
-                        ))
-                        .child(self.btn(
-                            "lang:en",
-                            "English",
-                            self.local_cfg.language == "en",
-                            pal,
-                            cx,
-                        ))
-                        .child(self.btn(
-                            "lang:ru",
-                            "Русский",
-                            self.local_cfg.language == "ru",
-                            pal,
-                            cx,
-                        )),
-                )
-                .child(
-                    row()
-                        .flex_wrap()
-                        .child(div().w(px(120.)).text_sm().child(self.t(135).to_owned()))
-                        .child(
-                            img("icons/hina-square.png")
-                                .size(px(24.))
-                                .rounded(px(6.))
-                                .flex_shrink_0(),
-                        )
-                        .child(self.btn(
-                            "icon_style:square",
-                            self.t(136).to_owned(),
-                            self.local_cfg.icon_style != "round",
-                            pal,
-                            cx,
-                        ))
-                        .child(
-                            img("icons/hina-round.png")
-                                .size(px(24.))
-                                .rounded(px(12.))
-                                .flex_shrink_0(),
-                        )
-                        .child(self.btn(
-                            "icon_style:round",
-                            self.t(137).to_owned(),
-                            self.local_cfg.icon_style == "round",
-                            pal,
-                            cx,
-                        )),
-                ),
-        );
-
-        // Account & Server + Domain Change
-        view = view.child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .mt_2()
-                .child(self.t(71).to_owned()),
-        );
-        if self.inputs.len() >= 6 {
-            for idx in 0..6 {
-                view = view.child(Input::new(&self.inputs[idx]));
-            }
-            view = view
-                .child(self.btn(
-                    "toggle_seed",
-                    self.t(if self.show_seed { 228 } else { 227 }).to_owned(),
-                    false,
-                    pal,
-                    cx,
-                ))
-                .when(self.show_seed, |v| {
-                    v.child(div().text_sm().child(self.seed.clone()))
-                })
-                .child(
-                    row()
-                        .flex_wrap()
-                        .child(self.btn("login", self.t(78).to_owned(), true, pal, cx))
-                        .when(self.session.is_some(), |r| {
-                            r.child(self.btn(
-                                "change_domain",
-                                self.t(79).to_owned(),
-                                false,
-                                pal,
-                                cx,
-                            ))
-                            .child(self.btn(
-                                "logout",
-                                self.t(80).to_owned(),
-                                false,
-                                pal,
-                                cx,
-                            ))
-                        })
-                        .child(self.btn("local", self.t(81).to_owned(), false, pal, cx)),
-                );
-        }
-
-        // Active sessions & recovery codes
-        if self.session.is_some() {
-            if !self.server_info.is_empty() {
-                view = view.child(div().text_xs().text_color(rgb(pal.muted)).child(format!(
-                    "{}: {}",
-                    self.t(183),
-                    self.server_info
-                )));
-            }
-            let mut ucol_row = row().flex_wrap().gap_1().child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(pal.muted))
-                    .child(self.t(176).to_owned()),
-            );
-            for hex in theme::COLOR_SWATCHES {
-                let active = self.user_color == *hex;
-                let k = format!("user_color:{hex}");
-                let mut dot = div()
-                    .id(SharedString::from(k.clone()))
-                    .w(px(20.))
-                    .h(px(20.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .border_2()
-                    .border_color(rgb(if active { pal.ink } else { pal.border }))
-                    .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
-                if let Some(c) = theme::parse_hex_color(hex) {
-                    dot = dot.bg(rgb(c));
-                } else {
-                    dot = dot.bg(rgb(pal.card_bg));
-                }
-                ucol_row = ucol_row.child(dot);
-            }
-            view = view.child(ucol_row);
-            view = view.child(div().font_weight(FontWeight::BOLD).mt_2().child(format!(
-                "{} ({}: {})",
-                self.t(82),
-                self.t(119),
-                self.recovery_remaining
-            )));
-            if self.inputs.len() > 13 {
-                view = view.child(
-                    row()
-                        .child(div().w(px(160.)).child(Input::new(&self.inputs[13])))
-                        .child(self.btn(
-                            "regen_recovery_codes",
-                            self.t(175).to_owned(),
-                            false,
-                            pal,
-                            cx,
-                        )),
-                );
-            }
-            for s in &self.sessions_list {
-                let sid = txt(s, "id");
-                view = view.child(
-                    row()
-                        .justify_between()
-                        .child(div().text_sm().child(format!(
-                            "{} {} · {}",
-                            txt(s, "label"),
-                            if s["current"] == true {
-                                "(current)"
-                            } else {
-                                ""
-                            },
-                            txt(s, "issued")
-                        )))
-                        .child(self.btn(
-                            &format!("revoke_session:{sid}"),
-                            self.t(83).to_owned(),
-                            false,
-                            pal,
-                            cx,
-                        )),
-                );
-            }
-
-            // Integration tokens (n8n / MCP)
-            view = view.child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .mt_2()
-                    .child(self.t(84).to_owned()),
-            );
-            let mut scope_row = row().flex_wrap().gap_1().child(self.btn(
-                "toggle_token_all",
-                format!(
-                    "{} {}",
-                    if self.token_all_projects {
-                        "☑"
-                    } else {
-                        "☐"
-                    },
-                    self.t(120)
-                ),
-                self.token_all_projects,
-                pal,
-                cx,
-            ));
-            if !self.token_all_projects {
-                for p in rows(&self.state, "projects") {
-                    if p["deleted"] == true || p["parent"].as_str().is_some_and(|s| !s.is_empty()) {
-                        continue;
-                    }
-                    let pid = txt(p, "id");
-                    let checked = self.token_project_ids.contains(pid);
-                    scope_row = scope_row.child(self.btn(
-                        &format!("toggle_token_proj:{pid}"),
-                        format!("{} {}", if checked { "☑" } else { "☐" }, txt(p, "name")),
-                        checked,
-                        pal,
-                        cx,
-                    ));
-                }
-            }
-            let mut perm_row = row().flex_wrap().gap_1();
-            for perm in ALL_TOKEN_PERMS {
-                let checked = self.token_permissions.contains(*perm);
-                perm_row = perm_row.child(self.btn(
-                    &format!("toggle_token_perm:{perm}"),
-                    format!("{} {perm}", if checked { "☑" } else { "☐" }),
-                    checked,
-                    pal,
-                    cx,
-                ));
-            }
-            if self.inputs.len() > 6 {
-                view = view
-                    .child(Input::new(&self.inputs[6]))
-                    .child(scope_row)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.t(156).to_owned()),
-                    )
-                    .child(perm_row)
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .child(self.btn(
-                                "toggle_token_never",
-                                format!(
-                                    "{} {}",
-                                    if self.token_never_expires {
-                                        "☑"
-                                    } else {
-                                        "☐"
-                                    },
-                                    self.t(121)
-                                ),
-                                self.token_never_expires,
-                                pal,
-                                cx,
-                            ))
-                            .child(self.btn(
-                                "create_token:api",
-                                self.t(86).to_owned(),
-                                true,
-                                pal,
-                                cx,
-                            ))
-                            .child(self.btn(
-                                "create_token:mcp",
-                                self.t(87).to_owned(),
-                                false,
-                                pal,
-                                cx,
-                            )),
-                    );
-            }
-            if !self.token_never_expires && self.inputs.len() > 12 {
-                view =
-                    view.child(row().child(div().w(px(140.)).child(Input::new(&self.inputs[12]))));
-            }
-            if !self.grants_list.is_empty() {
-                view = view.child(self.btn(
-                    "revoke_all_grants",
-                    self.t(174).to_owned(),
-                    false,
-                    pal,
-                    cx,
-                ));
-            }
-            for g in &self.grants_list {
-                let gid = txt(g, "id");
-                let exp = if txt(g, "expires").is_empty() {
-                    self.t(121).to_owned()
-                } else {
-                    txt(g, "expires").to_owned()
-                };
-                let scope_lbl = if g["allProjects"] == true {
-                    self.t(120).to_owned()
-                } else {
-                    let names: Vec<String> = g["scopes"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(V::as_str)
-                                .map(|sid| {
-                                    rows(&self.state, "projects")
-                                        .iter()
-                                        .find(|p| txt(p, "id") == sid)
-                                        .map(|p| txt(p, "name").to_owned())
-                                        .unwrap_or_else(|| sid.chars().take(8).collect())
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    names.join(", ")
-                };
-                let perms_lbl = g["permissions"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(V::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                let used_lbl = txt(g, "lastUsedAt");
-                let mut detail = format!(
-                    "{} [{}] · {} · {}",
-                    txt(g, "name"),
-                    txt(g, "kind"),
-                    scope_lbl,
-                    exp
-                );
-                if !perms_lbl.is_empty() {
-                    detail.push_str(&format!(" · {perms_lbl}"));
-                }
-                if !used_lbl.is_empty() {
-                    detail.push_str(&format!(" · {}: {}", self.t(184), used_lbl));
-                }
-                view = view.child(
-                    row()
-                        .justify_between()
-                        .child(div().flex_1().min_w_0().text_xs().child(detail))
-                        .child(self.btn(
-                            &format!("revoke_grant:{gid}"),
-                            self.t(83).to_owned(),
-                            false,
-                            pal,
-                            cx,
-                        )),
-                );
-            }
-
-            // Outgoing webhooks CRUD
-            view = view.child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .mt_2()
-                    .child(self.t(151).to_owned()),
-            );
-            let mut wh_scope = row().flex_wrap().gap_1().child(self.btn(
-                "toggle_wh_all",
-                format!(
-                    "{} {}",
-                    if self.wh_all_projects { "☑" } else { "☐" },
-                    self.t(120)
-                ),
-                self.wh_all_projects,
-                pal,
-                cx,
-            ));
-            if !self.wh_all_projects {
-                for p in rows(&self.state, "projects") {
-                    if p["deleted"] == true || p["parent"].as_str().is_some_and(|s| !s.is_empty()) {
-                        continue;
-                    }
-                    let pid = txt(p, "id");
-                    let checked = self.wh_project_ids.contains(pid);
-                    wh_scope = wh_scope.child(self.btn(
-                        &format!("toggle_wh_proj:{pid}"),
-                        format!("{} {}", if checked { "☑" } else { "☐" }, txt(p, "name")),
-                        checked,
-                        pal,
-                        cx,
-                    ));
-                }
-            }
-            let mut wh_ev = row().flex_wrap().gap_1();
-            for ev in ALL_WEBHOOK_EVENTS {
-                let checked = self.wh_events.contains(*ev);
-                wh_ev = wh_ev.child(self.btn(
-                    &format!("toggle_wh_event:{ev}"),
-                    format!("{} {ev}", if checked { "☑" } else { "☐" }),
-                    checked,
-                    pal,
-                    cx,
-                ));
-            }
-            if self.inputs.len() > 11 {
-                view = view
-                    .child(wh_scope)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(self.t(172).to_owned()),
-                    )
-                    .child(wh_ev)
-                    .child(
-                        row()
-                            .child(div().w(px(150.)).child(Input::new(&self.inputs[10])))
-                            .child(div().flex_1().child(Input::new(&self.inputs[11])))
-                            .child(self.btn(
-                                "create_webhook",
-                                self.t(154).to_owned(),
-                                false,
-                                pal,
-                                cx,
-                            )),
-                    );
-            }
-            for w in &self.webhooks_list {
-                let wid = txt(w, "id");
-                let mut line = format!("{} · {}", txt(w, "name"), txt(w, "url"));
-                if let Some(st) = w["lastStatus"].as_i64() {
-                    line.push_str(&format!(" · HTTP {st}"));
-                }
-                if !txt(w, "lastError").is_empty() {
-                    line.push_str(&format!(" · {}", txt(w, "lastError")));
-                }
-                if !txt(w, "lastTriggeredAt").is_empty() {
-                    line.push_str(&format!(" · {}", txt(w, "lastTriggeredAt")));
-                }
-                view = view.child(
-                    row()
-                        .justify_between()
-                        .child(div().flex_1().min_w_0().text_xs().child(line))
-                        .child(self.btn(
-                            &format!("delete_webhook:{wid}"),
-                            self.t(155).to_owned(),
-                            false,
-                            pal,
-                            cx,
-                        )),
-                );
-            }
-
-            if self.local_count > 0 {
-                view = view.child(row().mt_2().child(self.btn(
-                    "migrate_local",
-                    format!("{} ({})", self.t(157), self.local_count),
-                    false,
-                    pal,
-                    cx,
-                )));
-            }
-        }
-
-        // Project bindings & defaults
-        view = view.child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .mt_2()
-                .child(self.t(115).to_owned()),
-        );
-        let cur_inbox = bound(&self.state, "inbox");
-        let cur_date = bound(&self.state, "date");
-        let mut inb_row = row().flex_wrap().child(div().text_xs().child("Inbox →"));
-        let mut dt_row = row().flex_wrap().child(div().text_xs().child("Date →"));
-        for p in rows(&self.state, "projects") {
-            let pid = txt(p, "id");
-            let nm = txt(p, "name");
-            inb_row = inb_row.child(self.btn(
-                &format!("bind_inbox:{pid}"),
-                nm.to_owned(),
-                cur_inbox == pid,
-                pal,
-                cx,
-            ));
-            dt_row = dt_row.child(self.btn(
-                &format!("bind_date:{pid}"),
-                nm.to_owned(),
-                cur_date == pid,
-                pal,
-                cx,
-            ));
-        }
-        view = view.child(inb_row).child(dt_row);
-        if self.inputs.len() > 9 {
-            view = view.child(
-                row()
-                    .child(div().w(px(160.)).child(Input::new(&self.inputs[9])))
-                    .child(self.btn("save_bindings", self.t(117).to_owned(), false, pal, cx)),
-            );
-        }
-
-        // Path prefix mappings (SMB / NFS)
-        view = view.child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .mt_2()
-                .child(self.t(95).to_owned()),
-        );
-        for (idx, m) in self.local_cfg.path_mappings.iter().enumerate() {
-            view = view.child(
-                row()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(format!("{}  →  {}", m.remote, m.local)),
-                    )
-                    .child(self.btn(&format!("del_mapping:{idx}"), "×", false, pal, cx)),
-            );
-        }
-        if self.inputs.len() > 8 {
-            view = view.child(
-                row()
-                    .child(div().flex_1().child(Input::new(&self.inputs[7])))
-                    .child(div().flex_1().child(Input::new(&self.inputs[8])))
-                    .child(self.btn("add_mapping", self.t(98).to_owned(), false, pal, cx)),
-            );
-        }
-
-        // Desktop integration & ICS import
-        view = view
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .mt_2()
-                    .child(self.t(99).to_owned()),
-            )
-            .child(
-                row()
-                    .child(self.btn(
-                        "autostart",
-                        format!("{} {}", if self.autostart { "☑" } else { "☐" }, self.t(100)),
-                        self.autostart,
-                        pal,
-                        cx,
-                    ))
-                    .child(self.btn("ics", self.t(101).to_owned(), false, pal, cx))
-                    .child(self.btn("caldav", self.t(122).to_owned(), false, pal, cx)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(pal.muted))
-                    .child(self.t(118).to_owned()),
-            );
-
-        view
     }
 }
 
@@ -5435,17 +3654,19 @@ impl Render for Hina {
             .sidebar_width
             .clamp(246., 420.)
             .min((viewport - 300.).max(246.));
-        let show_sidebar = !self.sidebar_hidden && (!has_detail || viewport - width >= 735.);
-        let available = viewport - if show_sidebar { width + 5. } else { 0. };
-        let detail_width = self
-            .local_cfg
-            .detail_width
-            .clamp(350., (available - 304.).clamp(350., 660.))
-            .min(available);
-        if self.screen == "list" || show_sidebar {
-            self.navigation.refresh(&self.state, &now, &next);
+        let workspace = matches!(self.screen.as_str(), "list" | "settings");
+        let narrow = viewport <= 700.;
+        let show_sidebar = !self.sidebar_hidden;
+        let detail_width = if self.detail_expanded {
+            viewport
+        } else {
+            self.local_cfg.detail_width.clamp(350., 660.).min(viewport)
+        };
+        if workspace || show_sidebar {
+            self.navigation
+                .refresh(&self.state, &now, &next, self.local_cfg.show_completed);
         }
-        let sidebar = show_sidebar.then(|| self.render_sidebar(pal, width, cx));
+        let sidebar = (show_sidebar && !narrow).then(|| self.render_sidebar(pal, width, cx));
 
         let cur_project = rows(&self.state, "projects")
             .iter()
@@ -5457,7 +3678,6 @@ impl Render for Hina {
             .to_owned();
 
         let (_title_icon, screen_title) = match self.screen.as_str() {
-            "settings" => (None, self.t(13).to_owned()),
             "project" => (None, self.t(12).trim_start_matches("+ ").to_owned()),
             "subproject" => (None, self.t(19).trim_start_matches("+ ").to_owned()),
             "edit_project" => (None, self.t(21).to_owned()),
@@ -5475,7 +3695,7 @@ impl Render for Hina {
         };
 
         // Task toolbar
-        let top_bar = if self.screen == "list" && self.search_open {
+        let top_bar = if workspace && self.search_open {
             let mut bar = row()
                 .w_full()
                 .px_3()
@@ -5491,49 +3711,40 @@ impl Render for Hina {
             }
             bar.child(self.icon_btn("close_search", "icons/close.svg", 22., pal.muted, pal, cx))
         } else {
-            let mut bar = row().w_full().h(px(48.)).flex_shrink_0().gap_1();
-            if self.screen != "list" {
-                bar = bar.child(self.icon_btn("back", "icons/back.svg", 22., pal.ink, pal, cx));
-            }
-            if self.screen == "list" {
-                bar = bar.child(self.icon_btn(
-                    "toggle_sidebar",
-                    "icons/panel.svg",
-                    18.,
-                    pal.ink,
-                    pal,
-                    cx,
-                ));
-            }
-            let mut heading = row()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(17.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(pal.ink));
-            heading = heading.child(div().flex_1().min_w_0().truncate().child(screen_title));
-            bar = bar.child(heading);
-            if self.screen == "list" {
-                let is_date_view_bar = self.search.is_empty()
-                    && matches!(self.view.as_str(), "today" | "tomorrow" | "next");
-                let toggle_lbl = if is_date_view_bar {
-                    if self.expanded_date_tasks.is_empty() {
-                        "▸"
-                    } else {
-                        "▾"
-                    }
-                } else if self.collapsed_tasks.is_empty() {
-                    "▾"
-                } else {
-                    "▸"
-                };
+            let mut bar = row()
+                .w_full()
+                .h(px(46.))
+                .px(px(6.))
+                .flex_shrink_0()
+                .gap(px(if narrow { 1. } else { 6. }));
+            bar = if workspace {
+                bar.child(self.icon_btn("toggle_sidebar", "icons/panel.svg", 16., pal.ink, pal, cx))
+            } else {
+                bar.child(self.icon_btn("back", "icons/back.svg", 18., pal.ink, pal, cx))
+            };
+            bar = bar.child(
+                row()
+                    .gap(px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .font_weight(FontWeight::BOLD)
+                    .child(div().min_w_0().truncate().child(screen_title))
+                    .when(workspace && self.view == "today" && !narrow, |v| {
+                        v.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(pal.muted))
+                                .child(self.today_label()),
+                        )
+                    }),
+            );
+            if workspace {
                 bar = bar
-                    .child(self.btn("toggle_all_subtasks", toggle_lbl.to_owned(), false, pal, cx))
-                    .when(!show_sidebar, |b| {
-                        b.child(self.icon_btn(
+                    .when(!show_sidebar, |v| {
+                        v.child(self.icon_btn(
                             "open_search",
                             "icons/search.svg",
-                            18.,
+                            16.,
                             pal.ink,
                             pal,
                             cx,
@@ -5542,29 +3753,36 @@ impl Render for Hina {
                     .child(self.icon_btn(
                         "toggle_sort_menu",
                         "icons/sort.svg",
-                        22.,
-                        if self.sort_menu_open {
-                            pal.accent
-                        } else {
-                            pal.ink
-                        },
+                        16.,
+                        pal.ink,
                         pal,
                         cx,
-                    ));
-                if cur_project.is_some() {
-                    bar = bar.child(self.icon_btn(
+                    ))
+                    .child(self.icon_btn(
                         "toggle_project_menu",
                         "icons/more.svg",
-                        22.,
-                        if self.project_menu_open {
-                            pal.accent
-                        } else {
-                            pal.ink
-                        },
+                        16.,
+                        pal.ink,
                         pal,
                         cx,
-                    ));
-                }
+                    ))
+                    .child(
+                        div()
+                            .id("close-window")
+                            .size(px(24.))
+                            .flex_shrink_0()
+                            .ml(px(if narrow { 0. } else { 17. }))
+                            .mr(px(5.))
+                            .rounded_full()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(rgba(if self.dark { 0xffffff1a } else { 0x00000013 }))
+                            .hover(|v| v.bg(rgba(0x88888855)))
+                            .child(icons::icon("icons/x.svg", 13., pal.ink))
+                            .on_click(|_, win, _| win.remove_window()),
+                    );
             }
             bar
         };
@@ -5574,9 +3792,8 @@ impl Render for Hina {
             .flex_1()
             .min_w_0()
             .h_full()
-            .px(px(if self.screen == "list" { 10. } else { 20. }))
-            .pb_2()
-            .gap_1()
+            .px(px(if workspace { 0. } else { 20. }))
+            .gap_0()
             .bg(rgb(pal.main_bg))
             .child(top_bar);
 
@@ -5597,7 +3814,7 @@ impl Render for Hina {
             );
         }
         if let Some(undo) = &self.last_undo {
-            let undo_title = txt(&undo.previous, "title").to_owned();
+            let undo_title = undo.title().to_owned();
             center = center.child(
                 row()
                     .p_2()
@@ -5664,7 +3881,7 @@ impl Render for Hina {
                     .child(self.info_banner.clone()),
             );
         }
-        if !self.message.is_empty() {
+        if !self.message.is_empty() && !has_detail && self.screen != "settings" {
             center = center.child(
                 div()
                     .text_sm()
@@ -5673,9 +3890,7 @@ impl Render for Hina {
             );
         }
 
-        if self.screen == "settings" {
-            center = center.child(self.render_settings(pal, cx));
-        } else if self.screen == "list" && self.view == "tags" && self.search.is_empty() {
+        if workspace && self.view == "tags" && self.search.is_empty() {
             let mut tags = column().id("labels").flex_1().overflow_y_scroll();
             if self.navigation.tags.is_empty() {
                 tags = tags.child(self.t(222).to_owned());
@@ -5686,738 +3901,42 @@ impl Render for Hina {
                         &format!("nav:tag:{tag}"),
                         false,
                         Some(*n),
-                        false,
-                        pal,
-                        cx,
                         row()
                             .child(icons::icon("icons/tag.svg", 16., pal.muted))
                             .child(div().flex_1().truncate().child(tag.clone())),
+                        cx,
                     ),
                 );
             }
             center = center.child(tags);
-        } else if self.screen == "list" {
-            let key = format!(
-                "{:p}|{:?}",
-                std::sync::Arc::as_ptr(&self.state),
-                (
-                    &self.view,
-                    &self.search,
-                    &now,
-                    &sort_mode,
-                    &self.expanded_date_tasks,
-                    &self.collapsed_tasks,
-                    &self.show_all_subtasks_tasks
-                )
-            );
-            let layout = self
-                .layout
-                .as_ref()
-                .filter(|(k, _)| *k == key)
-                .map(|(_, layout)| layout.clone())
-                .unwrap_or_else(|| {
-                    let all_task_rows = rows(&self.state, "tasks");
-                    let del_anc = deleted_ancestor_ids(&self.state);
-                    let inbox_id = bound(&self.state, "inbox");
-                    let date_id = bound(&self.state, "date");
-                    let visible_done_projs: HashSet<&str> = rows(&self.state, "projects")
-                        .iter()
-                        .filter(|p| p["shared"] == true || p["showCompleted"] == true)
-                        .map(|p| txt(p, "id"))
-                        .collect();
-                    let mut title_by_id: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::with_capacity(all_task_rows.len());
-                    let mut child_counts: std::collections::HashMap<String, (usize, usize)> =
-                        std::collections::HashMap::new();
-                    for (i, row) in all_task_rows.iter().enumerate() {
-                        title_by_id.insert(txt(row, "id").to_owned(), i);
-                        if row["deleted"] != true {
-                            let par = txt(row, "parent");
-                            if !par.is_empty() {
-                                let entry = child_counts.entry(par.to_owned()).or_default();
-                                entry.1 += 1;
-                                if row["done"] == true {
-                                    entry.0 += 1;
-                                }
-                            }
-                        }
-                    }
-                    let mut tasks: Vec<&V> = all_task_rows
-                        .iter()
-                        .filter(|t| {
-                            if self.search.is_empty() {
-                                matches_view_indexed(
-                                    t,
-                                    &self.view,
-                                    &now,
-                                    &next,
-                                    &del_anc,
-                                    &inbox_id,
-                                    &date_id,
-                                    &visible_done_projs,
-                                )
-                            } else {
-                                t["deleted"] != true
-                                    && !del_anc.contains(txt(t, "id"))
-                                    && (["title", "description"]
-                                        .iter()
-                                        .any(|k| txt(t, k).to_lowercase().contains(&self.search))
-                                        || task_tags(t)
-                                            .iter()
-                                            .any(|tg| tg.to_lowercase().contains(&self.search)))
-                            }
-                        })
-                        .collect();
-                    match sort_mode.as_str() {
-                        "priority" => tasks
-                            .sort_by_key(|t| (t["priority"].as_i64().unwrap_or(4), txt(t, "day"))),
-                        "title" => tasks.sort_by_key(|t| txt(t, "title").to_lowercase()),
-                        "date" => tasks
-                            .sort_by_key(|t| (txt(t, "day"), t["priority"].as_i64().unwrap_or(4))),
-                        _ => tasks.sort_by(|a, b| {
-                            txt(a, "sortOrder")
-                                .cmp(txt(b, "sortOrder"))
-                                .then_with(|| txt(a, "day").cmp(txt(b, "day")))
-                        }),
-                    }
-                    if self.view == "today" && self.search.is_empty() {
-                        tasks.sort_by_key(|t| {
-                            let late = t["done"] != true && is_overdue(t, &now);
-                            !late
-                        });
-                    }
-
-                    let is_date_view = self.search.is_empty()
-                        && matches!(self.view.as_str(), "today" | "tomorrow" | "next");
-                    let mut live_children_map: std::collections::HashMap<&str, Vec<&V>> =
-                        std::collections::HashMap::new();
-                    for row in all_task_rows {
-                        let include = if self.view == "trash" && self.search.is_empty() {
-                            row["deleted"] == true
-                        } else {
-                            row["deleted"] != true && !del_anc.contains(txt(row, "id"))
-                        };
-                        if include {
-                            let par = txt(row, "parent");
-                            if !par.is_empty() {
-                                live_children_map.entry(par).or_default().push(row);
-                            }
-                        }
-                    }
-                    for ch in live_children_map.values_mut() {
-                        ch.sort_by(|a, b| {
-                            txt(a, "sortOrder")
-                                .cmp(txt(b, "sortOrder"))
-                                .then_with(|| txt(a, "day").cmp(txt(b, "day")))
-                                .then_with(|| txt(a, "title").cmp(txt(b, "title")))
-                        });
-                    }
-                    let has_children_set: HashSet<String> =
-                        live_children_map.keys().map(|k| (*k).to_owned()).collect();
-                    let mut hidden_sub_counts: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-                    let is_expanded_for = |tid: &str| -> bool {
-                        if is_date_view {
-                            self.expanded_date_tasks.contains(tid)
-                        } else {
-                            !self.collapsed_tasks.contains(tid)
-                        }
-                    };
-                    let visible_ids: HashSet<&str> = tasks.iter().map(|t| txt(t, "id")).collect();
-                    let mut roots: Vec<&V> = Vec::new();
-                    for t in &tasks {
-                        let par = txt(t, "parent");
-                        if !par.is_empty() && visible_ids.contains(par) {
-                            continue;
-                        }
-                        roots.push(*t);
-                    }
-                    let mut ordered_tasks: Vec<(&V, usize)> = Vec::new();
-                    let mut visited: HashSet<&str> = HashSet::new();
-                    let mut stack: Vec<(&V, usize, &str, bool)> = roots
-                        .into_iter()
-                        .rev()
-                        .map(|t| {
-                            let tid = txt(t, "id");
-                            (
-                                t,
-                                0,
-                                txt(t, "day"),
-                                self.show_all_subtasks_tasks.contains(tid),
-                            )
-                        })
-                        .collect();
-                    while let Some((cur, depth, eff_parent_day, show_all_branch)) = stack.pop() {
-                        let cid = txt(cur, "id");
-                        if !visited.insert(cid) {
-                            continue;
-                        }
-                        ordered_tasks.push((cur, depth.min(6)));
-                        if is_expanded_for(cid) {
-                            if let Some(ch) = live_children_map.get(cid) {
-                                let effective_day = if txt(cur, "day").is_empty() {
-                                    eff_parent_day
-                                } else {
-                                    txt(cur, "day")
-                                };
-                                let branch_show_all =
-                                    show_all_branch || self.show_all_subtasks_tasks.contains(cid);
-                                let mut hidden = 0usize;
-                                let mut push_list = Vec::new();
-                                for c in ch {
-                                    let cday = txt(c, "day");
-                                    let ok = !is_date_view
-                                        || branch_show_all
-                                        || effective_day.is_empty()
-                                        || cday.is_empty()
-                                        || cday == effective_day;
-                                    if ok {
-                                        push_list.push(*c);
-                                    } else {
-                                        hidden += 1;
-                                    }
-                                }
-                                if hidden > 0 {
-                                    hidden_sub_counts.insert(cid.to_owned(), hidden);
-                                }
-                                for c in push_list.into_iter().rev() {
-                                    stack.push((c, depth + 1, effective_day, branch_show_all));
-                                }
-                            }
-                        }
-                    }
-                    let is_flat_view = !self.search.is_empty()
-                        || matches!(
-                            self.view.as_str(),
-                            "today" | "tomorrow" | "next" | "recurring" | "completed" | "trash"
-                        )
-                        || self.view.starts_with("tag:");
-
-                    let is_manual = sort_mode == "manual" && self.search.is_empty();
-
-                    let mut member_colors: std::collections::HashMap<(String, String), u32> =
-                        std::collections::HashMap::new();
-                    for p in rows(&self.state, "projects") {
-                        let pid = txt(p, "id");
-                        if let Some(ms) = p["members"].as_array() {
-                            for m in ms {
-                                if let Some(c) = theme::parse_hex_color(txt(m, "color")) {
-                                    member_colors
-                                        .insert((pid.to_owned(), txt(m, "login").to_owned()), c);
-                                }
-                            }
-                        }
-                    }
-                    let mut group = None;
-                    let ordered = ordered_tasks
-                        .into_iter()
-                        .map(|(t, depth)| {
-                            let late = t["done"] != true && is_overdue(t, &now);
-                            let header = depth == 0 && group != Some(late);
-                            if header {
-                                group = Some(late);
-                            }
-                            (title_by_id[txt(t, "id")], depth, header)
-                        })
-                        .collect();
-                    std::rc::Rc::new(TaskLayout {
-                        ordered,
-                        title_by_id,
-                        child_counts,
-                        hidden_sub_counts,
-                        has_children_set,
-                        member_colors,
-                        is_flat_view,
-                        is_date_view,
-                        is_manual,
-                    })
-                });
-            self.layout = Some((key, layout.clone()));
-            let mut list = column().flex_1().id("tasks").min_h_0().gap(px(5.)).pr_2();
-            if let Some(p) = cur_project.as_ref().filter(|_| self.search.is_empty()) {
-                let note = txt(p, "description");
-                if !note.is_empty() {
-                    list = list.child(
-                        div()
-                            .pl(px(24.))
-                            .text_size(px(16.))
-                            .text_color(rgb(pal.muted))
-                            .truncate()
-                            .child(note.to_owned()),
-                    );
-                }
-                list = list.child(
-                    row()
-                        .ml(px(24.))
-                        .border_b_1()
-                        .border_color(rgb(pal.border))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(px(16.))
-                                .child(self.t(226).to_owned()),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(pal.muted))
-                                .text_size(px(13.))
-                                .child(layout.ordered.len().to_string()),
-                        )
-                        .child(div().flex_1())
-                        .child(self.icon_btn("new_task", "icons/plus.svg", 19., pal.ink, pal, cx)),
-                );
-            }
-
-            if self.view == "trash" && self.search.is_empty() {
-                let trashed_projs: Vec<&V> = rows(&self.state, "projects")
-                    .iter()
-                    .filter(|p| p["deleted"] == true)
-                    .collect();
-                list = list.child(row().justify_end().child(self.btn(
-                    "purge_trash",
-                    self.t(141).to_owned(),
-                    false,
-                    pal,
-                    cx,
-                )));
-                if !trashed_projs.is_empty() {
-                    list = list.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(pal.muted))
-                            .child(self.t(143).to_owned()),
-                    );
-                    let mut deleted_projects = column()
-                        .id("deleted-projects")
-                        .max_h(px(156.))
-                        .overflow_y_scroll()
-                        .gap_1();
-                    for tp in trashed_projs {
-                        let tpid = txt(tp, "id");
-                        deleted_projects = deleted_projects.child(
-                            row()
-                                .p_2()
-                                .rounded_xl()
-                                .bg(rgb(pal.card_bg))
-                                .border_1()
-                                .border_color(rgb(pal.border))
-                                .justify_between()
-                                .child(div().text_sm().child(txt(tp, "name").to_owned()))
-                                .child(self.btn(
-                                    &format!("restore_project:{tpid}"),
-                                    self.t(68).to_owned(),
-                                    false,
-                                    pal,
-                                    cx,
-                                )),
-                        );
-                    }
-                    list = list.child(deleted_projects);
-                }
-            }
-
-            if layout.ordered.is_empty() {
-                list = list.child(
-                    div()
-                        .py_8()
-                        .text_sm()
-                        .text_color(rgb(pal.muted))
-                        .child(self.t(16).to_owned()),
-                );
-            }
-
-            let entity = cx.entity();
-            let now = now.clone();
-            let next = next.clone();
-            let state = self.state.clone();
-            if self.task_list.item_count() != layout.ordered.len() {
-                self.task_list.reset(layout.ordered.len());
-            }
-            let tasks = gpui::list(self.task_list.clone(), move |ix, _, app| {
-                entity.update(app, |h, cx| {
-                    let (index, depth, header) = layout.ordered[ix];
-                    let (is_flat_view, is_date_view, is_manual) =
-                        (layout.is_flat_view, layout.is_date_view, layout.is_manual);
-                    let t = &rows(&state, "tasks")[index];
-                    let mut list =
-                        column()
-                            .w_full()
-                            .gap_0()
-                            .pb(if ix + 1 == layout.ordered.len() {
-                                px(84.)
-                            } else {
-                                px(0.)
-                            });
-                    let id = txt(t, "id").to_owned();
-                    let title_str = txt(t, "title").to_owned();
-                    let late = t["done"] != true && is_overdue(t, &now);
-                    if depth == 0 && h.view == "today" && h.search.is_empty() && header {
-                        list = list.child(
-                            div()
-                                .mt_2()
-                                .ml(px(24.))
-                                .pb_2()
-                                .mb_1()
-                                .border_b_1()
-                                .border_color(rgb(pal.border))
-                                .text_size(px(16.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(if late { pal.danger } else { pal.ink }))
-                                .child(if late {
-                                    h.t(15).to_owned()
-                                } else {
-                                    h.t(3).to_owned()
-                                }),
-                        );
-                    }
-                    let done = t["done"] == true;
-                    let by = txt(t, "byName");
-                    let prio_col = theme::priority_color(&pal, t["priority"].as_i64().unwrap_or(4));
-                    let member_col = if done && !by.is_empty() {
-                        layout
-                            .member_colors
-                            .get(&(txt(t, "project").to_owned(), by.to_owned()))
-                            .copied()
-                    } else {
-                        None
-                    };
-                    let strike = if by.is_empty() {
-                        pal.muted
-                    } else {
-                        member_col.unwrap_or_else(|| {
-                            [0x9567b8, 0xbf603f, 0x33766a, 0x4177bc]
-                                [by.bytes().map(usize::from).sum::<usize>() % 4]
-                        })
-                    };
-
-                    let mut meta_items: Vec<Div> = Vec::new();
-                    let due = display_day(t);
-                    let badge = (!due.is_empty()).then(|| {
-                        let day_label = if due.as_ref() == now {
-                            h.t(3).to_owned()
-                        } else if due.as_ref() == next {
-                            h.t(4).to_owned()
-                        } else {
-                            due.to_string()
-                        };
-                        let time = display_time(t);
-                        let label = format!(
-                            "{day_label}{}{}{}",
-                            count(t, &now),
-                            if time.is_empty() { "" } else { " " },
-                            time
-                        );
-                        let (bg, fg) = if late {
-                            (if h.dark { 0x402328 } else { 0xffdddd }, pal.danger)
-                        } else if due.as_ref() == now {
-                            if h.dark {
-                                (0x193b29, 0x47d88d)
-                            } else {
-                                (0xd8f0e2, 0x137543)
-                            }
-                        } else {
-                            (pal.sidebar_bg, pal.ink)
-                        };
-                        div()
-                            .rounded_md()
-                            .px_1p5()
-                            .py_0p5()
-                            .text_size(px(13.))
-                            .whitespace_nowrap()
-                            .text_color(rgb(fg))
-                            .bg(rgb(bg))
-                            .child(label)
-                    });
-                    let c_at = txt(t, "completedAt");
-                    if done && !c_at.is_empty() {
-                        meta_items.push(div().child(format!(
-                            "✓ {}",
-                            c_at.chars().take(16).collect::<String>().replace('T', " ")
-                        )));
-                    }
-                    let c_cnt = t["completedCount"].as_u64().unwrap_or(0);
-                    if c_cnt > 0 {
-                        meta_items.push(div().child(format!("↻{c_cnt}")));
-                    }
-                    let proj_id = txt(t, "project");
-                    let b_inbox = bound(&h.state, "inbox");
-                    let b_date = bound(&h.state, "date");
-                    if proj_id != b_inbox && proj_id != b_date && proj_id != h.view {
-                        let (p_icon, p_name) = h.nav_parts(proj_id);
-                        if !p_name.trim().is_empty() {
-                            let mut pr = row().gap(px(4.));
-                            if let Some(ic) = p_icon {
-                                pr = pr.child(emoji_span(ic, 12.));
-                            }
-                            meta_items.push(pr.child(p_name));
-                        }
-                    }
-                    for tg in task_tags(t) {
-                        meta_items.push(div().child(format!("#{tg}")));
-                    }
-                    if !txt(t, "url").is_empty() {
-                        meta_items.push(emoji_span("🔗", 12.));
-                    }
-                    if !txt(t, "fileUrl").is_empty() {
-                        meta_items.push(emoji_span("📁", 12.));
-                    }
-                    if !rows(t, "images").is_empty() {
-                        meta_items.push(
-                            row()
-                                .gap(px(2.))
-                                .child(emoji_span("🖼️", 12.))
-                                .child(rows(t, "images").len().to_string()),
-                        );
-                    }
-                    if let Some(&(done_subs, total_subs)) = layout.child_counts.get(id.as_str()) {
-                        if total_subs > 0 {
-                            meta_items.push(div().child(format!("{done_subs}/{total_subs}")));
-                        }
-                    }
-                    if is_flat_view {
-                        let par_id = txt(t, "parent");
-                        if !par_id.is_empty() {
-                            if let Some(&index) = layout.title_by_id.get(par_id) {
-                                let par_title = txt(&rows(&state, "tasks")[index], "title");
-                                meta_items.push(div().child(format!("↳ {par_title}")));
-                            }
-                        }
-                    }
-                    if !rows(t, "comments").is_empty() {
-                        meta_items.push(
-                            row()
-                                .gap(px(2.))
-                                .child(emoji_span("💬", 12.))
-                                .child(rows(t, "comments").len().to_string()),
-                        );
-                    }
-
-                    let target = format!("edit:{id}");
-                    let is_selected = h.selected_task_id.as_deref() == Some(id.as_str());
-                    let check_key = format!("check:{id}");
-                    let check_btn = div()
-                        .id(SharedString::from(check_key.clone()))
-                        .size(px(19.))
-                        .flex_shrink_0()
-                        .rounded(px(6.))
-                        .border_2()
-                        .border_color(rgb(if done { strike } else { prio_col }))
-                        .when(done, |d| d.bg(rgb(strike)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .when(done, |d| {
-                            d.child(icons::icon("icons/check.svg", 14., 0xffffff))
-                        })
-                        .on_click(cx.listener(move |h, _, w, cx| h.act(&check_key, w, cx)));
-
-                    let mut title_line = row().w_full().min_w_0().gap_2();
-                    if let Some(tc) = theme::parse_hex_color(txt(t, "color")) {
-                        title_line =
-                            title_line.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(tc)));
-                    }
-                    title_line = title_line.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::NORMAL)
-                            .when(done, |x| x.line_through().text_color(rgb(strike)))
-                            .child(title_str.clone()),
-                    );
-                    if done && !by.is_empty() {
-                        title_line = title_line.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(rgb(strike))
-                                .text_color(rgb(0xffffff))
-                                .text_size(px(10.))
-                                .child(initials(by)),
-                        );
-                    }
-
-                    let task_body = column()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .id(SharedString::from(target.clone()))
-                        .cursor_pointer()
-                        .child(title_line)
-                        .when(!meta_items.is_empty(), |col| {
-                            let mut meta_row = row()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .text_size(px(12.))
-                                .text_color(rgb(if late { pal.danger } else { pal.muted }));
-                            for (i, item) in meta_items.into_iter().enumerate() {
-                                if i > 0 {
-                                    meta_row = meta_row.child("·");
-                                }
-                                meta_row = meta_row.child(item);
-                            }
-                            col.child(meta_row)
-                        })
-                        .on_click(cx.listener(move |h, _, w, cx| h.act(&target, w, cx)));
-
-                    let card_id = format!("task-card:{id}");
-                    let drag_id = id.clone();
-                    let drop_id = id.clone();
-                    let ghost_title = title_str.clone();
-                    let mut card = row()
-                        .id(SharedString::from(card_id))
-                        .w_full()
-                        .pl(px(depth.min(5) as f32 * 23.))
-                        .pr(px(6.))
-                        .py(px(3.))
-                        .min_h(px(35.))
-                        .gap(px(7.))
-                        .rounded_md()
-                        .when(is_selected, |d| d.bg(rgb(pal.active_bg)))
-                        .hover(move |s| {
-                            if is_selected {
-                                s
-                            } else {
-                                s.bg(rgb(pal.card_hover))
-                            }
-                        });
-                    let has_children = layout.has_children_set.contains(&id);
-                    let expanded = if is_date_view {
-                        h.expanded_date_tasks.contains(&id)
-                    } else {
-                        !h.collapsed_tasks.contains(&id)
-                    };
-                    let toggle = format!("toggle_task_collapse:{id}");
-                    card = card
-                        .child(div().w(px(17.)).flex_shrink_0().when(has_children, |d| {
-                            d.child(
-                                div()
-                                    .id(SharedString::from(toggle.clone()))
-                                    .cursor_pointer()
-                                    .text_color(rgb(pal.muted))
-                                    .child(if expanded { "▾" } else { "▸" })
-                                    .on_click(
-                                        cx.listener(move |h, _, w, cx| h.act(&toggle, w, cx)),
-                                    ),
-                            )
-                        }))
-                        .child(check_btn)
-                        .when_some(badge, |d, b| d.child(b))
-                        .child(task_body);
-
-                    if layout.has_children_set.contains(&id) {
-                        let is_exp = expanded;
-                        if is_date_view && is_exp {
-                            let sk = format!("toggle_task_show_all_subs:{id}");
-                            let show_all_on = h.show_all_subtasks_tasks.contains(&id);
-                            let hidden_cnt =
-                                layout.hidden_sub_counts.get(&id).copied().unwrap_or(0);
-                            if show_all_on && !txt(t, "day").is_empty() {
-                                card = card.child(h.btn(&sk, h.t(206).to_owned(), true, pal, cx));
-                            } else if hidden_cnt > 0 {
-                                card = card.child(h.btn(
-                                    &sk,
-                                    format!("{} (+{hidden_cnt})", h.t(205)),
-                                    false,
-                                    pal,
-                                    cx,
-                                ));
-                            }
-                        }
-                    }
-
-                    if h.view == "trash" && h.search.is_empty() {
-                        let pk = format!("purge_task:{id}");
-                        card = card.child(
-                            div()
-                                .id(SharedString::from(pk.clone()))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgb(pal.danger))
-                                .child("×")
-                                .on_click(cx.listener(move |h, _, w, cx| h.act(&pk, w, cx))),
-                        );
-                    }
-
-                    if is_manual {
-                        let up_key = format!("move_task_up:{id}");
-                        let dn_key = format!("move_task_down:{id}");
-                        card = card
-                            .child(
-                                div()
-                                    .id(SharedString::from(up_key.clone()))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(rgb(pal.muted))
-                                    .child("↑")
-                                    .on_click(
-                                        cx.listener(move |h, _, w, cx| h.act(&up_key, w, cx)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(dn_key.clone()))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(rgb(pal.muted))
-                                    .child("↓")
-                                    .on_click(
-                                        cx.listener(move |h, _, w, cx| h.act(&dn_key, w, cx)),
-                                    ),
-                            )
-                            .on_drag(
-                                DraggedTask {
-                                    id: drag_id,
-                                    title: ghost_title,
-                                },
-                                move |dragged, _, _, cx| {
-                                    let t = dragged.title.clone();
-                                    cx.new(|_| DragGhost {
-                                        title: t,
-                                        bg: pal.card_bg,
-                                        fg: pal.ink,
-                                        border: pal.accent,
-                                    })
-                                },
-                            )
-                            .drag_over::<DraggedTask>(move |style, _, _, _| {
-                                style.border_t_2().border_color(rgb(pal.accent))
-                            })
-                            .on_drop(cx.listener(move |h, dragged: &DraggedTask, _, cx| {
-                                h.reorder_task_to(&dragged.id, &drop_id, cx);
-                            }));
-                    }
-
-                    list.child(card).into_any_element()
-                })
-            })
-            .flex_1()
-            .w_full()
-            .min_h_0();
-            list = list.child(tasks);
-            center = center.child(list);
-
+        } else if workspace {
+            center = center.child(self.planner(
+                pal,
+                &now,
+                &next,
+                &sort_mode,
+                window.viewport_size(),
+                cx,
+            ));
             // Floating task capture
-            if !bound(&self.state, "inbox").is_empty() && !has_detail {
+            if !bound(&self.state, "inbox").is_empty()
+                && !matches!(self.view.as_str(), "trash" | "completed")
+            {
                 center = center.child(
                     div()
                         .id("fab-new-task")
                         .absolute()
-                        .bottom(px(30.))
-                        .right(px(30.))
-                        .size(px(50.))
+                        .bottom(px(if narrow { 18. } else { 32. }))
+                        .right(px(if narrow { 18. } else { 32. }))
+                        .size(px(48.))
                         .rounded_full()
                         .bg(rgb(pal.accent))
-                        .shadow_lg()
+                        .shadow_sm()
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icons::icon("icons/plus.svg", 24., 0xffffff))
+                        .child(icons::icon("icons/plus.svg", 20., 0xffffff))
                         .on_click(cx.listener(|h, _, w, cx| h.act("new_task", w, cx))),
                 );
             }
@@ -6426,9 +3945,10 @@ impl Render for Hina {
             if self.sort_menu_open {
                 let mut menu = column()
                     .id("sort-menu")
+                    .occlude()
                     .absolute()
                     .top(px(52.))
-                    .right(px(if cur_project.is_some() { 54. } else { 20. }))
+                    .right(px(68.))
                     .w(px(196.))
                     .p_1p5()
                     .gap(px(2.))
@@ -6467,22 +3987,30 @@ impl Render for Hina {
 
             // Floating Project overflow (⋮) dropdown menu
             if self.project_menu_open {
-                if let Some(proj) = &cur_project {
-                    let mut menu = column()
-                        .id("project-menu")
-                        .absolute()
-                        .top(px(52.))
-                        .right(px(20.))
-                        .w(px(210.))
-                        .p_1p5()
-                        .gap(px(2.))
-                        .rounded_xl()
-                        .bg(rgb(pal.card_bg))
-                        .border_1()
-                        .border_color(rgb(pal.border))
-                        .shadow_lg();
+                let mut menu = column()
+                    .id("project-menu")
+                    .occlude()
+                    .absolute()
+                    .top(px(52.))
+                    .right(px(20.))
+                    .w(px(210.))
+                    .p_1p5()
+                    .gap(px(2.))
+                    .rounded_xl()
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .shadow_lg();
 
-                    if proj["shared"] != true {
+                menu = menu.child(self.btn(
+                    "toggle_all_subtasks",
+                    self.t(340).to_owned(),
+                    false,
+                    pal,
+                    cx,
+                ));
+                if let Some(proj) = &cur_project {
+                    if proj["shared"] != true && !self.local_cfg.show_completed {
                         let showing = proj["showCompleted"] == true;
                         menu =
                             menu.child(
@@ -6548,8 +4076,8 @@ impl Render for Hina {
                                 .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx))),
                         );
                     }
-                    center = center.child(menu);
                 }
+                center = center.child(menu);
             }
         } else {
             // Modal screens: project / edit_project / subproject / share / preview
@@ -6996,11 +4524,12 @@ impl Render for Hina {
         let resizing = self.resizing_sidebar;
         let resize_handle = div()
             .id("sidebar-resize")
+            .absolute()
+            .left(px(width - 3.))
             .w(px(5.))
             .h_full()
             .flex_shrink_0()
             .cursor_col_resize()
-            .bg(rgb(pal.main_bg))
             .flex()
             .items_center()
             .justify_center()
@@ -7020,8 +4549,34 @@ impl Render for Hina {
 
         let mut layout = div()
             .id("root-layout")
+            .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|h, ev: &KeyDownEvent, win, cx| {
+                if ev.keystroke.modifiers.control
+                    && ev.keystroke.key == "f"
+                    && h.screen == "list"
+                    && h.selected_task_id.is_none()
+                {
+                    h.act("open_search", win, cx);
+                    return;
+                }
+                if ev.keystroke.key == "escape" {
+                    if h.screen == "settings" && !h.settings_section.is_empty() {
+                        h.act("settings_section:", win, cx)
+                    } else if h.screen != "list" {
+                        h.act("back", win, cx)
+                    } else if h.selected_task_id.is_some() {
+                        h.act("close_detail", win, cx)
+                    } else if h.search_open {
+                        h.act("close_search", win, cx)
+                    } else {
+                        h.sidebar_menu = false;
+                        h.sort_menu_open = false;
+                        h.project_menu_open = false;
+                        cx.notify();
+                    }
+                    return;
+                }
                 if ev.keystroke.modifiers.alt && h.screen == "list" {
                     let sort_mode = h.state["preferences"]["sortMode"]
                         .as_str()
@@ -7037,100 +4592,177 @@ impl Render for Hina {
                     }
                 }
             }))
-            .font_family("Roboto")
-            .text_size(px(17.))
+            .font_family("Cantarell")
+            .text_size(px(16.))
             .flex()
             .flex_row()
             .size_full()
             .gap_0()
             .text_color(rgb(pal.ink))
             .bg(rgb(pal.main_bg))
-            .on_mouse_move(cx.listener(|h, ev: &MouseMoveEvent, win, cx| {
-                if h.resizing_detail {
-                    h.local_cfg.detail_width = (f32::from(win.viewport_size().width)
-                        - f32::from(ev.position.x))
-                    .clamp(350., 660.);
-                    cx.notify();
-                }
-                if h.resizing_sidebar {
-                    let w = f32::from(ev.position.x).clamp(246., 420.);
-                    if (w - h.local_cfg.sidebar_width).abs() > 0.5 {
-                        h.local_cfg.sidebar_width = w;
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|h, _, _, cx| {
-                    if h.resizing_sidebar || h.resizing_detail {
-                        h.resizing_detail = false;
-                        h.resizing_sidebar = false;
-                        h.store.save_local_settings(&h.local_cfg);
-                        cx.notify();
-                    }
-                }),
-            )
-            .when_some(sidebar, |layout, sidebar| {
-                layout.child(sidebar).child(resize_handle)
-            })
+            .when_some(sidebar, |layout, sidebar| layout.child(sidebar))
             .child(center)
-            .on_drop(cx.listener(|h, paths: &ExternalPaths, _, cx| {
-                if h.selected_task_id.is_none() || !h.draft.is_object() {
-                    return;
-                }
-                let space = 100usize.saturating_sub(rows(&h.draft, "images").len());
-                let file_paths: Vec<std::path::PathBuf> = paths.paths().to_vec();
-                if file_paths.is_empty() || space == 0 {
-                    return;
-                }
-                let photos = h.store.1.clone();
-                let profile = txt(&h.state, "id").to_owned();
-                let task = h.draft["id"].clone();
-                h.staging_photos += 1;
-                cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { photos.stage(&profile, file_paths, space) })
-                        .await;
-                    let _ = this.update(cx, |h, cx| {
-                        h.staging_photos -= 1;
-                        if h.draft["id"] == task {
-                            match res {
-                                Ok(files) => {
-                                    let mut images = rows(&h.draft, "images").to_vec();
-                                    images.extend(files);
-                                    h.draft["images"] = json!(images);
-                                    h.message.clear();
-                                }
-                                Err(e) => h.message = e,
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }));
+            .when(show_sidebar && !narrow, |layout| {
+                layout.child(resize_handle)
+            })
+            .when(show_sidebar && narrow, |l| {
+                l.child(
+                    div()
+                        .id("close-nav")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(rgba(0x00000055))
+                        .on_click(cx.listener(|h, _, w, cx| h.act("toggle_sidebar", w, cx))),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .h_full()
+                        .occlude()
+                        .child(self.render_sidebar(pal, width, cx)),
+                )
+            });
 
         if has_detail {
             layout = layout
                 .child(
                     div()
-                        .id("detail-resize")
-                        .cursor_col_resize()
-                        .w(px(5.))
-                        .h_full()
-                        .flex_shrink_0()
-                        .hover(move |d| d.bg(rgb(pal.accent)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|h, _, _, cx| {
-                                h.resizing_detail = true;
-                                cx.notify();
-                            }),
-                        ),
+                        .id("editor-shade")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(linear_gradient(
+                            270.,
+                            linear_color_stop(rgba(0x00000088), 0.),
+                            linear_color_stop(rgba(0x00000000), 0.8),
+                        ))
+                        .on_click(cx.listener(|h, _, w, cx| h.act("close_detail", w, cx))),
                 )
-                .child(self.render_detail_pane(pal, cx).w(px(detail_width)));
+                .child(
+                    column()
+                        .id("editor")
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .h_full()
+                        .w(px(detail_width))
+                        .on_drop(cx.listener(|h, paths: &ExternalPaths, _, cx| {
+                            if h.selected_task_id.is_none() || !h.draft.is_object() {
+                                return;
+                            }
+                            let space = 100usize.saturating_sub(rows(&h.draft, "images").len());
+                            let file_paths: Vec<std::path::PathBuf> = paths.paths().to_vec();
+                            if file_paths.is_empty() || space == 0 {
+                                return;
+                            }
+                            let photos = h.store.1.clone();
+                            let profile = txt(&h.state, "id").to_owned();
+                            let task = h.draft["id"].clone();
+                            h.staging_photos += 1;
+                            cx.spawn(async move |this, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move { photos.stage(&profile, file_paths, space) })
+                                    .await;
+                                let _ = this.update(cx, |h, cx| {
+                                    h.staging_photos -= 1;
+                                    if h.draft["id"] == task {
+                                        match res {
+                                            Ok(files) => {
+                                                let mut images = rows(&h.draft, "images").to_vec();
+                                                images.extend(files);
+                                                h.draft["images"] = json!(images);
+                                                h.message.clear();
+                                            }
+                                            Err(e) => h.message = e,
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }))
+                        .gap_0()
+                        .occlude()
+                        .shadow_lg()
+                        .bg(rgb(pal.detail_bg))
+                        .when(!self.message.is_empty(), |v| {
+                            v.child(
+                                div()
+                                    .p_2()
+                                    .text_color(rgb(pal.danger))
+                                    .child(self.message.clone()),
+                            )
+                        })
+                        .child(self.render_detail_pane(pal, cx).flex_1().min_h_0().w_full()),
+                )
+                .when(!self.detail_expanded, |v| {
+                    v.child(
+                        div()
+                            .id("detail-resize")
+                            .absolute()
+                            .right(px(detail_width - 3.))
+                            .w(px(6.))
+                            .h_full()
+                            .cursor_col_resize()
+                            .hover(move |d| d.bg(rgb(pal.accent)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|h, _, _, cx| {
+                                    h.resizing_detail = true;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                });
+        } else if self.screen == "settings" {
+            layout = layout.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(12.))
+                    .bg(rgba(0x00000066))
+                    .occlude()
+                    .child(self.render_settings(pal, cx)),
+            );
+        }
+        if self.resizing_detail || self.resizing_sidebar {
+            layout = layout.child(
+                div()
+                    .id("resizing")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor_col_resize()
+                    .on_mouse_move(cx.listener(|h, ev: &MouseMoveEvent, win, cx| {
+                        if h.resizing_detail {
+                            h.local_cfg.detail_width = (f32::from(win.viewport_size().width)
+                                - f32::from(ev.position.x))
+                            .clamp(350., 660.);
+                            cx.notify();
+                        }
+                        if h.resizing_sidebar {
+                            let w = f32::from(ev.position.x).clamp(246., 420.);
+                            if (w - h.local_cfg.sidebar_width).abs() > 0.5 {
+                                h.local_cfg.sidebar_width = w;
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|h, _, _, cx| h.finish_resize(cx)),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|h, _, _, cx| h.finish_resize(cx)),
+                    ),
+            );
         }
         layout
     }
@@ -7169,7 +4801,7 @@ fn main() {
         .run(move |cx| {
             gpui_component::init(cx);
             fonts::load_bundled_fonts(cx);
-            Theme::global_mut(cx).font_family = "Roboto".into();
+            Theme::global_mut(cx).font_family = "Cantarell".into();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

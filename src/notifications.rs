@@ -1,4 +1,5 @@
-use crate::store::{rows, txt};
+use crate::i18n::{Catalog, LangPref};
+use crate::store::{LocalSettings, rows, txt};
 use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeZone};
 use serde_json::{Value as V, json};
 
@@ -207,7 +208,21 @@ fn send(body: String) {
         .status();
 }
 
-pub fn events(state: &mut V, reply: &V, ru: bool) {
+fn dispatch(notices: Vec<String>) {
+    if !notices.is_empty() {
+        std::thread::spawn(move || {
+            for text in notices {
+                send(text)
+            }
+        });
+    }
+}
+
+pub fn events(state: &mut V, reply: &V, ru: bool, cfg: &LocalSettings) {
+    dispatch(event_notices(state, reply, ru, cfg));
+}
+
+fn event_notices(state: &mut V, reply: &V, ru: bool, cfg: &LocalSettings) -> Vec<String> {
     let last = state["lastEvent"].as_i64();
     let mut latest = last.unwrap_or(0);
     let mut notices = Vec::new();
@@ -215,7 +230,11 @@ pub fn events(state: &mut V, reply: &V, ru: bool) {
     for event in rows(reply, "events") {
         let seq = event["id"].as_i64().unwrap_or(0);
         latest = latest.max(seq);
-        if last.is_none_or(|n| seq <= n) {
+        // Even when muted, advance the cursor so re-enabling won't replay old events.
+        if !cfg.notifications
+            || (cfg.hide_notification_text && !notices.is_empty())
+            || last.is_none_or(|n| seq <= n)
+        {
             continue;
         }
         let action = txt(event, "action");
@@ -258,6 +277,17 @@ pub fn events(state: &mut V, reply: &V, ru: bool) {
             ("edit", false) => "updated",
             _ => continue,
         };
+        if cfg.hide_notification_text {
+            notices.push(
+                if ru {
+                    "Изменения в проекте"
+                } else {
+                    "Project update"
+                }
+                .to_owned(),
+            );
+            continue;
+        }
         let title = if action == "invite" {
             rows(state, "projects")
                 .iter()
@@ -274,17 +304,16 @@ pub fn events(state: &mut V, reply: &V, ru: bool) {
         notices.push(format!("{} {} «{}»", txt(event, "actor"), verb, title));
     }
     state["lastEvent"] = json!(latest);
-    if !notices.is_empty() {
-        std::thread::spawn(move || {
-            for text in notices {
-                send(text)
-            }
-        });
-    }
+    notices
 }
 
-pub fn reminders(state: &mut V) -> bool {
-    let now = Local::now().timestamp();
+pub fn reminders(state: &mut V, cfg: &LocalSettings) -> bool {
+    let (changed, notices) = due_notices(state, cfg, Local::now().timestamp());
+    dispatch(notices);
+    changed
+}
+
+fn due_notices(state: &mut V, cfg: &LocalSettings, now: i64) -> (bool, Vec<String>) {
     let default_time = state["preferences"]["defaultReminderTime"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -322,36 +351,108 @@ pub fn reminders(state: &mut V) -> bool {
         else {
             continue;
         };
-        let Some(local_ts) = resolve_due_timestamp(due, txt(t, "zone")) else {
+        let zone = match txt(t, "zone").trim() {
+            "" => cfg.timezone.as_str(),
+            explicit => explicit,
+        };
+        let Some(local_ts) = resolve_due_timestamp(due, zone) else {
             continue;
         };
         let id = txt(t, "id");
         for min in offsets {
             let stamp = local_ts - min * 60;
-            let key = format!("{id}:{min}");
             if stamp <= now && now - stamp < 3600 {
-                if state["alerts"][&key] != stamp {
-                    notices.push(txt(t, "title").to_string());
+                let key = format!("{id}:{min}");
+                if cfg.notifications && state["alerts"][&key] != stamp {
+                    if !cfg.hide_notification_text {
+                        notices.push(txt(t, "title").to_owned());
+                    } else if notices.is_empty() {
+                        let ru = match LangPref::from_str(&cfg.language) {
+                            LangPref::Ru => true,
+                            LangPref::En => false,
+                            LangPref::Auto => Catalog::detect_system_ru(),
+                        };
+                        notices.push(
+                            if ru {
+                                "Напоминание о задаче"
+                            } else {
+                                "Task reminder"
+                            }
+                            .to_owned(),
+                        );
+                    }
                 }
                 fresh.insert(key, json!(stamp));
             }
         }
     }
-    if !notices.is_empty() {
-        std::thread::spawn(move || {
-            for text in notices {
-                send(text)
-            }
-        });
+    let changed = state["alerts"].as_object() != Some(&fresh);
+    if changed {
+        state["alerts"] = V::Object(fresh);
     }
-    let changed = state["alerts"] != V::Object(fresh.clone());
-    state["alerts"] = V::Object(fresh);
-    changed
+    (changed, notices)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_and_muted_events_never_replay_sensitive_text() {
+        let mut state = json!({"lastEvent":1,"tasks":[{"id":"a","title":"secret"}]});
+        let reply = json!({"events":[{"id":2,"task":"a","actor":"guest","action":"create"}]});
+        let mut cfg = LocalSettings::default();
+        assert_eq!(
+            event_notices(&mut state, &reply, false, &cfg),
+            ["Project update"]
+        );
+        cfg.hide_notification_text = false;
+        assert!(event_notices(&mut state, &reply, false, &cfg).is_empty());
+        state["lastEvent"] = json!(1);
+        assert_eq!(
+            event_notices(&mut state, &reply, false, &cfg),
+            ["guest created «secret»"]
+        );
+        state["lastEvent"] = json!(1);
+        cfg.notifications = false;
+        assert!(event_notices(&mut state, &reply, false, &cfg).is_empty());
+        assert_eq!(state["lastEvent"], 2);
+    }
+
+    #[test]
+    fn reminder_uses_default_zone_unless_task_has_its_own() {
+        let mut cfg = LocalSettings {
+            timezone: "Europe/Moscow".into(),
+            language: "en".into(),
+            ..LocalSettings::default()
+        };
+        let mut state = json!({"tasks":[
+            {"id":"a","title":"secret","day":"2026-06-15","offset":"0"},
+            {"id":"b","title":"later","day":"2026-06-15","zone":"UTC","reminders":[0]}
+        ]});
+        let now = DateTime::parse_from_rfc3339("2026-06-15T06:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(due_notices(&mut state, &cfg, now).1, ["Task reminder"]);
+        assert_eq!(state["alerts"], json!({"a:0":now}));
+        cfg.hide_notification_text = false;
+        assert_eq!(
+            due_notices(&mut state, &cfg, now),
+            (false, Vec::<String>::new())
+        );
+        let later = now + 3 * 3600;
+        assert_eq!(due_notices(&mut state.clone(), &cfg, later).1, ["later"]);
+        cfg.notifications = false;
+        assert_eq!(
+            due_notices(&mut state, &cfg, later),
+            (true, Vec::<String>::new())
+        );
+        cfg.notifications = true;
+        assert_eq!(
+            due_notices(&mut state, &cfg, later),
+            (false, Vec::<String>::new())
+        );
+    }
 
     #[test]
     fn rejects_unknown_editor_zones_before_saving() {
