@@ -551,10 +551,8 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
     let local = s["id"] == "local";
     let mut generated = None;
     let list = s[k].as_array_mut().unwrap();
-    let before = list
-        .iter()
-        .position(|t| t["id"] == b["id"])
-        .map(|i| list.remove(i));
+    let index = list.iter().position(|t| t["id"] == b["id"]);
+    let before = index.map(|i| list.remove(i));
     if !project && let Some(old) = &before {
         if b["daily"] == false && old["daily"] == true {
             b.as_object_mut().unwrap().remove("recurrence");
@@ -673,7 +671,13 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
             }
         }
     }
-    list.insert(0, b.clone());
+    // Keep task offsets stable so one edit never dirties a whole prefix.
+    let position = if project {
+        0
+    } else {
+        index.unwrap_or(list.len())
+    };
+    list.insert(position, b.clone());
     if let Some(record) = generated {
         s["repeatUndo"] = record;
     }
@@ -1798,6 +1802,44 @@ mod tests {
     }
 
     #[test]
+    fn editing_the_last_task_and_adding_a_task_keep_a_small_journal() {
+        let path = std::env::temp_dir().join(uid());
+        let store = test_store(&path);
+        let mut old = empty();
+        old["tasks"] = V::Array(
+            (0..100)
+                .map(|i| json!({"id":i.to_string(),"project":"inbox"}))
+                .collect(),
+        );
+        assert!(store.save(&old));
+        let mut next = old.clone();
+        apply(
+            &mut next,
+            json!({"id":"99","project":"inbox","done":true}),
+            false,
+        );
+        apply(
+            &mut next,
+            json!({"id":"100","project":"inbox","title":"new"}),
+            false,
+        );
+        assert!(store.save_edit(&old, &next));
+        assert_eq!(next["tasks"][99]["done"], true);
+        assert_eq!(store.load("local"), next);
+        let bytes: i64 = store
+            .0
+            .query_row(
+                "SELECT length(body) FROM profile_edits WHERE profile='local' AND seq=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(bytes < 1024);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     #[ignore = "manual benchmark, uses a disposable on-disk database"]
     fn benchmark_profile_save() {
         let path = std::env::temp_dir().join(uid());
@@ -1829,10 +1871,12 @@ mod tests {
                 .unwrap();
             let mut samples = [Vec::new(), Vec::new()];
             for trial in 0..=11 {
+                let mut task = next["tasks"][n - 1].clone();
+                task["done"] = json!(trial % 2 == 0);
+                apply(&mut next, task, false);
+                prior["tasks"][n - 1] = next["tasks"][n - 1].clone();
                 for run in 0..2 {
                     let mode = (trial + run) % 2;
-                    next["tasks"][0]["done"] = json!(trial % 2 == 0);
-                    prior["tasks"][0]["done"] = next["tasks"][0]["done"].clone();
                     let start = std::time::Instant::now();
                     if mode == 0 {
                         let bytes = store.1.0.encrypt("prior", prior.to_string().as_bytes());
