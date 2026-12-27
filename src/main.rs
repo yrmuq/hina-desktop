@@ -145,14 +145,12 @@ const MONTH_SHORT_RU: &[&str] = &[
     "Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек",
 ];
 
-fn parse_monthly_days_input(raw: &str) -> Result<Vec<i8>, String> {
+fn parse_monthly_days_input(raw: &str) -> Result<Vec<i8>, ()> {
     let mut out = Vec::new();
     for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let d: i8 = tok
-            .parse()
-            .map_err(|_| "HINA-DESK04 Invalid monthly day".to_owned())?;
+        let d: i8 = tok.parse().map_err(|_| ())?;
         if d != -1 && !(1..=31).contains(&d) {
-            return Err("HINA-DESK04 Monthly days must be 1..31 or -1".into());
+            return Err(());
         }
         if !out.contains(&d) {
             out.push(d);
@@ -161,19 +159,17 @@ fn parse_monthly_days_input(raw: &str) -> Result<Vec<i8>, String> {
     Ok(out)
 }
 
-fn parse_monthly_weekdays_input(raw: &str) -> Result<Vec<V>, String> {
+fn parse_monthly_weekdays_input(raw: &str) -> Result<Vec<V>, ()> {
     let mut out = Vec::new();
     for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let up = tok.to_ascii_uppercase();
         if !up.is_ascii() || up.len() < 3 {
-            return Err("HINA-DESK04 Use format like 1FR,3FR,-1MO".into());
+            return Err(());
         }
         let (n_str, wd) = up.split_at(up.len() - 2);
-        let n: i8 = n_str
-            .parse()
-            .map_err(|_| "HINA-DESK04 Use format like 1FR,3FR,-1MO".to_owned())?;
+        let n: i8 = n_str.parse().map_err(|_| ())?;
         if n == 0 || !(-5..=5).contains(&n) || !WEEKDAYS.contains(&wd) {
-            return Err("HINA-DESK04 Use format like 1FR,3FR,-1MO".into());
+            return Err(());
         }
         out.push(json!({"nth": n, "weekday": wd}));
     }
@@ -716,7 +712,7 @@ impl Hina {
 
     fn save(&mut self, s: V) -> bool {
         if !self.store.save_edit(&self.state, &s) {
-            self.message = "HINA-DESK01 SQLite write failed".into();
+            self.message = format!("HINA-DESK01 {}", self.t(237));
             return false;
         }
         if s["id"] == "local" {
@@ -838,7 +834,7 @@ impl Hina {
                             }
                             if unchanged {
                                 if !h.store.save_blob(&profile, bytes) {
-                                    h.message = "HINA-DESK01 SQLite write failed".into();
+                                    h.message = format!("HINA-DESK01 {}", h.t(237));
                                     cx.notify();
                                     return;
                                 }
@@ -1362,7 +1358,7 @@ impl Hina {
                 .saturating_add(h_val.unwrap_or(0).saturating_mul(60))
                 .saturating_add(m_val.unwrap_or(0));
             if mins > 5_256_000 {
-                self.message = "HINA-DESK04 Reminder exceeds 10 years".into();
+                self.message = format!("HINA-DESK14 {}", self.t(230));
                 cx.notify();
                 return;
             }
@@ -1420,12 +1416,9 @@ impl Hina {
         b["fileUrl"] = json!(file_url);
         let zone_str = self.field(18, cx).trim().to_owned();
         if !zone_str.is_empty() {
-            if zone_str.len() > 64
-                || !zone_str
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'/' | b'_' | b'+' | b'-'))
+            if zone_str != txt(&self.original_task, "zone") && !notifications::valid_zone(&zone_str)
             {
-                self.message = "HINA-DESK04 Invalid timezone name".into();
+                self.message = format!("HINA-DESK13 {}", self.t(229));
                 cx.notify();
                 return;
             }
@@ -1491,8 +1484,8 @@ impl Hina {
                     Ok(_) => {
                         rec.remove("monthlyDays");
                     }
-                    Err(e) => {
-                        self.message = e;
+                    Err(()) => {
+                        self.message = format!("HINA-DESK15 {}", self.t(231));
                         cx.notify();
                         return;
                     }
@@ -1504,8 +1497,8 @@ impl Hina {
                     Ok(_) => {
                         rec.remove("monthlyWeekdays");
                     }
-                    Err(e) => {
-                        self.message = e;
+                    Err(()) => {
+                        self.message = format!("HINA-DESK15 {}", self.t(232));
                         cx.notify();
                         return;
                     }
@@ -1513,7 +1506,7 @@ impl Hina {
             }
             if !end_date.is_empty() {
                 if end_date.parse::<chrono::NaiveDate>().is_err() {
-                    self.message = "HINA-DESK04 Invalid recurrence end date".into();
+                    self.message = format!("HINA-DESK15 {}", self.t(233));
                     cx.notify();
                     return;
                 }
@@ -1570,7 +1563,7 @@ impl Hina {
             || (!txt(&b, "time").is_empty()
                 && chrono::NaiveTime::parse_from_str(txt(&b, "time"), "%H:%M").is_err())
         {
-            self.message = "HINA-DESK04 Check title, date (YYYY-MM-DD), and time (HH:mm)".into();
+            self.message = format!("HINA-DESK16 {}", self.t(234));
             cx.notify();
             return;
         }
@@ -2094,7 +2087,7 @@ impl Hina {
                 if let Some(mut session) = self.session.clone() {
                     let code = self.field(13, cx).trim().to_owned();
                     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-                        self.message = "HINA-DESK04 Enter 6-digit TOTP code".into();
+                        self.message = format!("HINA-DESK17 {}", self.t(235));
                         cx.notify();
                         return;
                     }
@@ -2299,7 +2292,7 @@ impl Hina {
             "save_bindings" => {
                 let def_time = self.field(9, cx).trim().to_owned();
                 if chrono::NaiveTime::parse_from_str(&def_time, "%H:%M").is_err() {
-                    self.message = "HINA-DESK04 Time must be HH:mm".into();
+                    self.message = format!("HINA-DESK18 {}", self.t(236));
                     cx.notify();
                     return;
                 }

@@ -149,6 +149,15 @@ fn zone_offset(zone: &str, stamp: i64, wall_time: bool) -> Option<(i32, i64)> {
     Some((offset, adjusted))
 }
 
+pub fn valid_zone(zone: &str) -> bool {
+    zone.len() <= 64
+        && zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
+        && (parse_fixed_offset(zone).is_some()
+            || zone_offset(zone, Local::now().timestamp(), false).is_some())
+}
+
 pub fn task_clock(zone: &str, now: DateTime<Local>) -> DateTime<FixedOffset> {
     let z = zone.trim();
     let offset = parse_fixed_offset(z).or_else(|| {
@@ -343,6 +352,14 @@ pub fn reminders(state: &mut V) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unknown_editor_zones_before_saving() {
+        assert!(valid_zone("Europe/Berlin"));
+        assert!(valid_zone("UTC"));
+        assert!(!valid_zone("Missing/City"));
+        assert!(!valid_zone("../etc/passwd"));
+    }
 
     #[test]
     fn resolves_iana_time_and_daylight_transitions() {

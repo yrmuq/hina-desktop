@@ -14,3 +14,9 @@
 | `HINA-DESK10` | CalDAV requires HTTPS before sending credentials |
 | `HINA-DESK11` | Private import destinations or updated server capabilities unavailable |
 | `HINA-DESK12` | The current task no longer matches the action being undone |
+| `HINA-DESK13` | Unknown or unsupported time zone |
+| `HINA-DESK14` | Reminder exceeds ten years |
+| `HINA-DESK15` | Invalid recurrence day, weekday or end date |
+| `HINA-DESK16` | Invalid title, task date or time |
+| `HINA-DESK17` | Malformed one-time authentication code |
+| `HINA-DESK18` | Incorrect default reminder time |
