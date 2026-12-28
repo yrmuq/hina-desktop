@@ -30,31 +30,63 @@ impl Preferences<'_, '_> {
         column()
             .gap(px(12.))
             .flex_shrink_0()
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .line_height(px(21.))
-                    .child(title.to_owned()),
-            )
+            .when(!title.is_empty(), |d| {
+                d.child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .line_height(px(21.))
+                        .child(title.to_owned()),
+                )
+            })
             .child(card)
     }
 
-    fn line(&self, action: String, label: u32, icon: Option<&'static str>, control: Div) -> Div {
+    fn line(
+        &self,
+        action: String,
+        label: &str,
+        subtitle: Option<u32>,
+        icon: Option<&'static str>,
+        control: Div,
+    ) -> Div {
         let pal = self.pal;
         let item = row()
             .id(SharedString::from(action.clone()))
             .tab_index(0)
             .focus_visible(move |d| d.bg(rgb(pal.active_bg)))
-            .gap(px(10.))
-            .min_h(px(44.))
-            .py(px(5.))
-            .rounded(px(6.))
+            .gap(px(12.))
+            .min_h(px(if subtitle.is_some() { 64. } else { 50. }))
+            .mx(px(-12.))
+            .px(px(12.))
+            .py(px(7.))
+            .rounded(px(10.))
             .cursor_pointer()
             .hover(move |d| d.bg(rgb(pal.card_hover)))
             .when_some(icon, |d, name| d.child(icons::icon(name, 16., pal.ink)))
-            .child(div().min_w_0().flex_1().child(self.app.t(label).to_owned()))
+            .child(
+                column()
+                    .gap(px(1.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(div().child(label.to_owned()))
+                    .when_some(subtitle, |d, id| {
+                        d.child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(px(17.))
+                                .text_color(rgb(pal.muted))
+                                .child(self.app.t(id).to_owned()),
+                        )
+                    }),
+            )
             .child(control)
-            .on_click(self.cx.listener(move |h, _, w, cx| h.act(&action, w, cx)));
+            .on_click(self.cx.listener(move |h, _, w, cx| {
+                if action.strip_prefix("settings_section:") == Some(h.settings_section.as_str()) {
+                    h.act(h.settings_parent(), w, cx);
+                } else {
+                    h.act(&action, w, cx)
+                }
+            }));
         column().gap_0().flex_shrink_0().child(item)
     }
 
@@ -81,13 +113,14 @@ impl Preferences<'_, '_> {
                     .bg(rgb(0xffffff))
                     .shadow_sm(),
             );
-        self.line(action.to_owned(), label, None, switch)
+        self.line(action.to_owned(), self.app.t(label), None, None, switch)
     }
 
-    fn link(&self, section: &str, label: u32, icon: &'static str) -> Div {
+    fn link(&self, section: &str, label: u32, subtitle: Option<u32>, icon: &'static str) -> Div {
         self.line(
             format!("settings_section:{section}"),
-            label,
+            self.app.t(label),
+            subtitle,
             Some(icon),
             div()
                 .flex_shrink_0()
@@ -123,7 +156,13 @@ impl Preferences<'_, '_> {
                 14.,
                 self.pal.ink,
             ));
-        self.line(format!("settings_section:{section}"), label, None, field)
+        self.line(
+            format!("settings_section:{section}"),
+            self.app.t(label),
+            None,
+            None,
+            field,
+        )
     }
 
     fn select(
@@ -155,7 +194,7 @@ impl Preferences<'_, '_> {
                     .when(active, |d| d.bg(rgb(pal.active_bg)))
                     .hover(move |d| d.bg(rgb(pal.card_hover)))
                     .on_click(self.cx.listener(move |h, _, w, cx| {
-                        h.settings_section.clear();
+                        h.settings_section = picker_page(&h.settings_section).to_owned();
                         h.act(&action, w, cx);
                     }));
                 if key == "icon_style" {
@@ -181,112 +220,256 @@ impl Preferences<'_, '_> {
 
     fn overview(&self) -> Div {
         let h = self.app;
-        let cfg = &h.local_cfg;
-        let prefs = &h.state["preferences"];
-        let sort = prefs["sortMode"].as_str().unwrap_or("manual");
-        let time = prefs["defaultReminderTime"].as_str().unwrap_or("09:00");
-        let zone = if cfg.timezone.is_empty() {
-            h.t(94)
-        } else {
-            &cfg.timezone
+        let theme = match h.local_cfg.theme.as_str() {
+            "light" => 91,
+            "dark" => 92,
+            _ => 90,
         };
         column()
-            .gap(px(22.))
+            .gap(px(24.))
             .flex_shrink_0()
             .child(self.group(
-                h.t(250),
-                [
-                    self.select(
-                        "theme",
-                        89,
-                        &cfg.theme,
-                        112.,
-                        &[("auto", h.t(90)), ("light", h.t(91)), ("dark", h.t(92))],
-                    ),
-                    self.toggle("compact", 251, cfg.compact),
-                    self.toggle("show_completed", 252, cfg.show_completed),
-                    self.select(
-                        "sort",
-                        253,
-                        sort,
-                        143.,
-                        &[
-                            ("manual", h.t(254)),
-                            ("date", h.t(9)),
-                            ("priority", h.t(255)),
-                            ("title", h.t(256)),
-                        ],
-                    ),
-                ],
+                "",
+                [self.link("account", 392, Some(393), "icons/circle-user-round.svg")],
             ))
             .child(self.group(
-                h.t(218),
+                "",
                 [
-                    self.toggle("notifications", 257, cfg.notifications),
-                    self.toggle("hide_notification_text", 258, cfg.hide_notification_text),
-                    self.picker("time", 259, time, 118.),
-                    self.picker("zone", 217, zone, 148.),
-                ],
-            ))
-            .child(self.group(
-                APP_NAME,
-                [
-                    self.toggle("autostart", 260, h.autostart),
-                    self.link("account", 71, "icons/circle-user-round.svg"),
-                    self.link("imports", 261, "icons/file-down.svg"),
-                    self.link("paths", 262, "icons/folder.svg"),
-                    self.link("integration", 263, "icons/blocks.svg"),
+                    self.link("home", 394, Some(395), "icons/home.svg"),
+                    self.link("general", 396, Some(397), "icons/settings.svg"),
+                    self.link("tasks", 398, None, "icons/check-round.svg"),
+                    self.link("sidebar", 399, Some(400), "icons/panel-open.svg"),
+                    self.link("appearance", 250, Some(theme), "icons/palette.svg"),
+                    self.link("quick_add", 401, Some(402), "icons/plus-large.svg"),
                 ],
             ))
             .child(self.group(
                 h.t(264),
                 [
-                    self.select(
-                        "lang",
-                        93,
-                        &cfg.language,
-                        130.,
-                        &[("auto", h.t(94)), ("en", "English"), ("ru", "Русский")],
-                    ),
-                    self.select(
-                        "icon_style",
-                        135,
-                        &cfg.icon_style,
-                        143.,
-                        &[("square", h.t(136)), ("round", h.t(137))],
-                    ),
-                    self.link("bindings", 115, "icons/panel.svg"),
+                    self.link("imports", 261, None, "icons/file-down.svg"),
+                    self.link("paths", 262, None, "icons/folder.svg"),
+                    self.link("integration", 263, None, "icons/blocks.svg"),
                 ],
             ))
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(rgb(self.pal.muted))
-                    .child(h.t(118).to_owned()),
-            )
-            .child(
-                row().justify_end().child(
-                    div()
-                        .id("settings-done")
-                        .px(px(15.))
-                        .py(px(6.))
-                        .rounded(px(7.))
-                        .bg(rgb(self.pal.accent))
-                        .text_color(rgb(0xffffff))
-                        .font_weight(FontWeight::BOLD)
-                        .cursor_pointer()
-                        .child(h.t(112).to_owned())
-                        .on_click(self.cx.listener(|h, _, w, cx| h.act("back", w, cx))),
-                ),
-            )
+    }
+
+    fn radio(&self, active: bool) -> Div {
+        div()
+            .size(px(19.))
+            .flex_shrink_0()
+            .rounded_full()
+            .border_2()
+            .border_color(rgb(if active {
+                self.pal.accent
+            } else {
+                self.pal.muted
+            }))
+            .when(active, |d| {
+                d.bg(rgb(self.pal.accent))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(7.)).bg(rgb(0xffffff)).rounded_full())
+            })
+    }
+
+    fn page(&self, page: &str) -> Div {
+        let h = self.app;
+        let cfg = &h.local_cfg;
+        let prefs = &h.state["preferences"];
+        let col = column().gap(px(24.)).flex_shrink_0();
+        match page {
+            "" => self.overview(),
+            "home" => {
+                let views = [
+                    ("inbox", "icons/mailbox.svg"),
+                    ("today", "icons/star-outline.svg"),
+                    ("tomorrow", "icons/sunrise.svg"),
+                    ("next", "icons/month.svg"),
+                    ("recurring", "icons/repeat-2.svg"),
+                    ("completed", "icons/check-round.svg"),
+                    ("all", "icons/done.svg"),
+                    ("tags", "icons/tag-outline.svg"),
+                ];
+                col.child(self.group(
+                    h.t(403),
+                    views.map(|(key, icon)| {
+                        self.line(
+                            format!("home_view:{key}"),
+                            &h.nav_parts(key).1,
+                            None,
+                            Some(icon),
+                            self.radio(cfg.home_view == key),
+                        )
+                    }),
+                ))
+            }
+            "general" => {
+                let time = prefs["defaultReminderTime"].as_str().unwrap_or("09:00");
+                let zone = if cfg.timezone.is_empty() {
+                    h.t(94)
+                } else {
+                    &cfg.timezone
+                };
+                col.child(self.group(
+                    "",
+                    [
+                        self.toggle("autostart", 260, h.autostart),
+                        self.select(
+                            "lang",
+                            93,
+                            &cfg.language,
+                            130.,
+                            &[("auto", h.t(94)), ("en", "English"), ("ru", "Русский")],
+                        ),
+                    ],
+                ))
+                .child(self.group(
+                    h.t(218),
+                    [
+                        self.toggle("notifications", 257, cfg.notifications),
+                        self.toggle("hide_notification_text", 258, cfg.hide_notification_text),
+                        self.picker("time", 259, time, 118.),
+                        self.picker("zone", 217, zone, 148.),
+                    ],
+                ))
+            }
+            "tasks" => {
+                let mut options = vec![
+                    self.toggle("show_completed", 252, cfg.show_completed),
+                    self.toggle("open_task_sidebar", 390, cfg.open_task_sidebar),
+                ];
+                if cfg.open_task_sidebar {
+                    options.push(self.toggle("pin_details", 391, cfg.pin_details));
+                }
+                options.push(self.select(
+                    "sort",
+                    253,
+                    prefs["sortMode"].as_str().unwrap_or("manual"),
+                    143.,
+                    &[
+                        ("manual", h.t(254)),
+                        ("date", h.t(9)),
+                        ("priority", h.t(255)),
+                        ("title", h.t(256)),
+                    ],
+                ));
+                col.child(self.group(h.t(396), options))
+                    .child(self.group("", [self.link("bindings", 115, None, "icons/panel.svg")]))
+            }
+            "sidebar" => col.child(self.group(
+                "",
+                [
+                    self.toggle("toggle_projects_section", 406, cfg.projects_open),
+                    self.toggle("toggle_tags_section", 407, cfg.tags_open),
+                ],
+            )),
+            "appearance" => {
+                let auto = cfg.theme == "auto";
+                let mode = if h.dark { "dark" } else { "light" };
+                col.child(self.group(
+                    h.t(405),
+                    [self.toggle(
+                        if auto {
+                            if h.dark { "theme:dark" } else { "theme:light" }
+                        } else {
+                            "theme:auto"
+                        },
+                        404,
+                        auto,
+                    )],
+                ))
+                .when(!auto, |v| {
+                    v.child(self.group(
+                        "",
+                        [
+                            self.line(
+                                "theme:light".into(),
+                                h.t(91),
+                                None,
+                                Some("icons/sunrise.svg"),
+                                self.radio(mode == "light"),
+                            ),
+                            self.line(
+                                "theme:dark".into(),
+                                h.t(92),
+                                None,
+                                Some("icons/star-outline.svg"),
+                                self.radio(mode == "dark"),
+                            ),
+                        ],
+                    ))
+                })
+                .child(self.group(
+                    "",
+                    [
+                        self.toggle("compact", 251, cfg.compact),
+                        self.select(
+                            "icon_style",
+                            135,
+                            &cfg.icon_style,
+                            143.,
+                            &[("square", h.t(136)), ("round", h.t(137))],
+                        ),
+                    ],
+                ))
+            }
+            "quick_add" => {
+                const COMMAND: &str = "hina-desktop --quick-add";
+                let copy = row()
+                    .id("copy-quick-add")
+                    .tab_index(0)
+                    .h(px(42.))
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(rgb(self.pal.accent))
+                    .child(h.t(413).to_owned())
+                    .on_click(self.cx.listener(|_, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(COMMAND.to_owned()));
+                    }));
+                col.child(div().child(h.t(412).to_owned()))
+                    .child(self.group("", [div().py(px(12.)).child(COMMAND), div().child(copy)]))
+            }
+            _ => h.settings_page(page, self.pal, self.cx),
+        }
+    }
+}
+
+// Picker options are expanded within their own page. Keeping the parent
+// explicit makes Escape, the back arrow and selecting an option agree.
+fn picker_page(section: &str) -> &str {
+    match section {
+        "lang" => "general",
+        "icon_style" => "appearance",
+        "sort" => "tasks",
+        other => other,
+    }
+}
+
+fn parent_action(section: &str) -> &'static str {
+    match section {
+        "time" | "zone" | "lang" => "settings_section:general",
+        "icon_style" => "settings_section:appearance",
+        "bindings" | "sort" => "settings_section:tasks",
+        _ => "settings_section:",
     }
 }
 
 impl Hina {
+    pub(super) fn settings_parent(&self) -> &'static str {
+        parent_action(&self.settings_section)
+    }
+
     pub(super) fn render_settings(&self, pal: Palette, cx: &Context<Self>) -> Stateful<Div> {
-        let section = self.settings_section.as_str();
+        let section = picker_page(&self.settings_section);
         let title = match section {
-            "account" => 71,
+            "account" => 392,
+            "home" => 394,
+            "general" => 396,
+            "tasks" => 398,
+            "sidebar" => 399,
+            "appearance" => 250,
+            "quick_add" => 401,
             "imports" => 261,
             "paths" => 262,
             "integration" => 263,
@@ -314,19 +497,20 @@ impl Hina {
         let bar = row()
             .h(px(46.))
             .flex_shrink_0()
-            .pl(px(11.))
-            .pr(px(21.))
+            .px(px(12.))
             .child(div().size(px(24.)).flex_shrink_0().when(title != 13, |d| {
-                d.child(heading_button("settings_section:", "icons/back.svg"))
+                d.child(heading_button(parent_action(section), "icons/back.svg"))
             }))
             .child(
-                div()
+                self.window_drag("preferences-drag", cx)
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_center()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .font_weight(FontWeight::BOLD)
-                    .child(self.t(title).to_owned()),
+                    .child(div().min_w_0().truncate().child(self.t(title).to_owned())),
             )
             .child(heading_button("back", "icons/close.svg"));
         let mut dialog = column()
@@ -335,8 +519,9 @@ impl Hina {
             .gap_0()
             .occlude()
             .w_full()
-            .max_w(px(540.))
+            .max_w(px(450.))
             .h_full()
+            .max_h(px(600.))
             .min_h_0()
             .rounded(px(16.))
             .shadow_xl()
@@ -399,19 +584,14 @@ impl Hina {
                     ),
             );
         }
-        let body = if title == 13 {
-            Preferences { app: self, pal, cx }.overview()
-        } else {
-            self.settings_page(section, pal, cx)
-        };
+        let body = Preferences { app: self, pal, cx }.page(section);
         dialog.child(
             column()
                 .min_h_0()
                 .flex_1()
-                .pt(px(13.))
-                .pl(px(22.))
-                .pr(px(32.))
-                .pb(px(22.))
+                .pt(px(18.))
+                .px(px(24.))
+                .pb(px(24.))
                 .child(body)
                 .overflow_y_scrollbar()
                 .id(SharedString::from(format!("settings-page-{title}"))),
@@ -942,5 +1122,22 @@ impl Hina {
             _ => {}
         }
         view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parent_action, picker_page};
+
+    #[test]
+    fn closing_a_picker_keeps_the_current_preferences_page() {
+        for key in ["lang", "sort", "icon_style"] {
+            let page = picker_page(key);
+            assert_ne!(page, key);
+            assert_eq!(parent_action(key), format!("settings_section:{page}"));
+            assert_eq!(parent_action(page), "settings_section:");
+        }
+        assert_eq!(parent_action("bindings"), "settings_section:tasks");
+        assert_eq!(parent_action("zone"), "settings_section:general");
     }
 }

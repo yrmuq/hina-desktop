@@ -7,7 +7,7 @@ const ICON_SUN_PNG: &[u8] = include_bytes!("../assets/sun.png");
 pub const APP_ICON_SQUARE: &[u8] = include_bytes!("../assets/icon-square.png");
 pub const APP_ICON_ROUND: &[u8] = include_bytes!("../assets/icon-round.png");
 
-// Lucide paths from the approved Hina layouts. See assets/NOTICE for licenses.
+// Lucide and custom controls. See assets/NOTICE for licenses.
 // A legacy name in the same arm resolves to the same static SVG data.
 macro_rules! svg_assets {
     ($( $name:literal $(| $alias:literal)? => $body:literal ),+ $(,)?) => {
@@ -34,7 +34,12 @@ macro_rules! svg_assets {
 }
 
 svg_assets! {
-    "alarm-clock" | "clock" => r#"
+    "clock" => r#"
+        <circle cx="12" cy="12" r="10" />
+        <path d="M12 6v6l4 2" />
+    "#,
+    "arrow-turn-down-right" => r#"<path d="M4 4v8a4 4 0 0 0 4 4h12m-5-5 5 5-5 5" />"#,
+    "alarm-clock" => r#"
         <circle cx="12" cy="13" r="8" />
         <path d="M12 9v4l2 2" />
         <path d="M5 3 2 6" />
@@ -54,7 +59,7 @@ svg_assets! {
         <path d="m9 16 3-3 3 3" />
         <rect x="2" y="3" width="20" height="5" rx="1" />
     "#,
-    "arrow-down-wide-narrow" | "sort" => r#"
+    "arrow-down-wide-narrow" => r#"
         <path d="m3 16 4 4 4-4" />
         <path d="M7 20V4" />
         <path d="M11 4h10" />
@@ -188,7 +193,7 @@ svg_assets! {
         <path d="m3 21 7-7" />
         <path d="M4 14h6v6" />
     "#,
-    "panel-left" | "panel" => r#"
+    "panel-left" => r#"
         <rect width="18" height="18" x="3" y="3" rx="2" />
         <path d="M9 3v18" />
     "#,
@@ -312,13 +317,103 @@ svg_assets! {
         <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
         <circle cx="9" cy="7" r="4" />
     "#,
+    "minimize" => r#"<path d="M7 17h10" />"#,
+    "maximize" => r#"<path d="M6 11v7h7l-7-7zM18 13V6h-7l7 7z" fill="black" stroke-width="1" />"#,
+    "restore" => r#"<path d="M9 8V5h10v10h-3M5 9h10v10H5z" stroke-width="2" />"#,
+    "arrow-right" => r#"<path d="M4 12h16m-7-7 7 7-7 7" />"#,
+    "arrow-down" => r#"<path d="M12 4v16m7-7-7 7-7-7" />"#,
+    "chevron-up" => r#"<path d="m6 15 6-6 6 6" />"#,
+    "paper" => r#"<path d="M5 2h9l5 5v15H5zM14 2v5h5" stroke-width="2" />"#,
+    "paperclip" => r#"<path d="m20 11-9 9a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l9-9" stroke-width="2" />"#,
+    "palette" => r#"
+        <path d="M12 22A10 10 0 1 1 22 12c0 3-2 4-5 4h-2c-2 0-3 1-2 3s0 3-1 3Z" stroke-width="2"/>
+        <path d="M6 12h.1M9 7h.1M14 6h.1M18 10h.1" />
+    "#,
     "x" | "close" => r#"
         <path d="M18 6 6 18" />
         <path d="m6 6 12 12" />
     "#,
 }
 
-const PNG_ASSETS: &[(&str, &[u8])] = &[
+// Symbolic icons from Planlet (see assets/NOTICE). Keep their 16-unit viewBox
+// and filled contours separate from the 24-unit stroked controls above.
+macro_rules! symbol {
+    ($name:literal, $body:literal) => {
+        (
+            concat!("icons/", $name, ".svg"),
+            concat!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">"#,
+                $body,
+                "</svg>"
+            )
+            .as_bytes(),
+        )
+    };
+}
+
+const EMBEDDED_ASSETS: &[(&str, &[u8])] = &[
+    symbol!(
+        "mailbox",
+        r#"
+        <path d="m2.188 2c-1.207 0-2.188 0.801-2.188 2v9.977c0 1.203 0.98 2 2.188 2h11.625c1.207 0 2.188-1.016 2.188-2.219v-9.539c0-1.199-0.98-2.219-2.188-2.219zm-0.188 2h12v10h-12z"/>
+        <path d="m1 8v1h3.625c0.023 0.301-0.008 0.605 0.301 1.223c0.438 0.871 1.406 1.777 3.074 1.777s2.637-0.906 3.07-1.777c0.309-0.617 0.281-0.922 0.305-1.223h2.625v-1h-3.5v0.5s-0.008 0.648-0.324 1.277c-0.312 0.629-0.844 1.223-2.176 1.223s-1.863-0.594-2.18-1.223c-0.312-0.629-0.32-1.277-0.32-1.277v-0.5z"/>
+    "#
+    ),
+    symbol!(
+        "month",
+        r#"
+        <path d="m4 0v1c-1.645 0-3 1.355-3 3v8c0 1.645 1.355 3 3 3h8c1.645 0 3-1.355 3-3v-8c0-1.645-1.355-3-3-3v-1h-1v1h-6v-1zm-1 6h10v6c0 0.57-0.43 1-1 1h-8c-0.57 0-1-0.43-1-1zm1 1v2h2v-2zm3 0v2h2v-2zm3 0v2h2v-2zm-6 3v2h2v-2zm3 0v2h2v-2z"/>
+    "#
+    ),
+    symbol!(
+        "check-round",
+        r#"
+        <path d="m9.492 0.141c-0.852-0.164-1.723-0.184-2.574-0.066c-1.699 0.23-3.328 1.008-4.602 2.293c-2.547 2.566-3.051 6.539-1.23 9.664c1.824 3.121 5.531 4.637 9.02 3.684c3.488-0.949 5.906-4.133 5.891-7.75c0-0.551-0.453-1-1.004-0.996c-0.551 0.004-0.996 0.453-0.996 1.004c0.016 2.723-1.793 5.098-4.418 5.816c-2.625 0.715-5.391-0.418-6.762-2.766c-1.371-2.352-0.996-5.316 0.922-7.25c1.914-1.93 4.875-2.336 7.238-0.984c0.477 0.273 1.09 0.109 1.363-0.371c0.273-0.48 0.109-1.09-0.371-1.367c-0.785-0.445-1.621-0.75-2.477-0.91z"/>
+        <path d="m15.754 3.656c0.176-0.199 0.262-0.461 0.246-0.723c-0.02-0.266-0.141-0.512-0.34-0.688c-0.199-0.176-0.461-0.266-0.727-0.246c-0.266 0.016-0.512 0.141-0.688 0.34l-6.297 7.195l-2.242-2.246c-0.391-0.391-1.023-0.391-1.414 0c-0.188 0.188-0.293 0.445-0.293 0.711s0.105 0.52 0.293 0.707l3 3c0.195 0.195 0.465 0.301 0.742 0.293c0.277-0.012 0.535-0.133 0.719-0.344z"/>
+    "#
+    ),
+    symbol!(
+        "star-outline",
+        r#"
+        <path d="m7.977 0.164l-2.457 4.93l-5.461 0.84l3.93 3.863l-0.887 5.449l4.887-2.547l4.91 2.531l-0.332-1.969l-0.578-3.469l3.922-3.883l-5.449-0.816zm0.008 4.465l1.156 2.289l2.523 0.379l-1.82 1.805l0.422 2.52l-2.281-1.176l-2.266 1.18l0.414-2.531l-1.824-1.789l2.539-0.391z"/>
+    "#
+    ),
+    symbol!(
+        "tag-outline",
+        r#"
+        <path d="m6 4.5c0 0.828-0.672 1.5-1.5 1.5s-1.5-0.672-1.5-1.5s0.672-1.5 1.5-1.5s1.5 0.672 1.5 1.5z"/>
+        <path d="m0 7.09c0 0.848 0.336 1.66 0.938 2.262l5.383 5.383c0.93 0.934 2.43 0.934 3.359 0l4.965-4.965c0.98-0.98 0.98-2.559 0-3.539l-5.418-5.418c-0.52-0.52-1.227-0.812-1.961-0.812h-3.266c-2.215 0-4 1.785-4 4zm4-5.09h3.266c0.207 0 0.402 0.082 0.547 0.227l5.418 5.418c0.191 0.191 0.191 0.52 0 0.711l-4.965 4.965c-0.145 0.145-0.387 0.145-0.531 0l-5.383-5.383c-0.227-0.227-0.352-0.531-0.352-0.848v-3.09c0-1.098 0.902-2 2-2z"/>
+    "#
+    ),
+    symbol!(
+        "plus-large",
+        r#"
+        <path d="m7 1v6h-6v2h6v6h2v-6h6v-2h-6v-6z"/>
+    "#
+    ),
+    symbol!(
+        "panel",
+        r#"
+        <path d="m9.5 14v-12h5v12z" fill-opacity="0.34902"/>
+        <path d="m13 1c1.645 0 3 1.355 3 3v8c0 1.645-1.355 3-3 3h-10c-1.645 0-3-1.355-3-3v-8c0-1.645 1.355-3 3-3zm0 2h-10c-0.57 0-1 0.43-1 1v8c0 0.57 0.43 1 1 1h10c0.57 0 1-0.43 1-1v-8c0-0.57-0.43-1-1-1z"/>
+        <path d="m10 2h-1v12h1z"/>
+    "#
+    ),
+    symbol!(
+        "panel-open",
+        r#"
+        <path d="m6.5 14v-12h-5v12z" fill-opacity="0.34902"/>
+        <path d="m3 1c-1.645 0-3 1.355-3 3v8c0 1.645 1.355 3 3 3h10c1.645 0 3-1.355 3-3v-8c0-1.645-1.355-3-3-3zm0 2h10c0.57 0 1 0.43 1 1v8c0 0.57-0.43 1-1 1h-10c-0.57 0-1-0.43-1-1v-8c0-0.57 0.43-1 1-1z"/>
+        <path d="m6 2h1v12h-1z"/>
+    "#
+    ),
+    symbol!(
+        "sort",
+        r#"
+        <path d="m13 0c0.551 0 1 0.449 1 1v11h2v1h-0.008c0.004 0.266-0.102 0.52-0.285 0.707l-2 2c-0.391 0.391-1.023 0.391-1.414 0l-2-2c-0.184-0.188-0.289-0.441-0.289-0.707h-0.004v-1h2v-11c0-0.551 0.449-1 1-1z"/>
+        <path d="m9.5 10c0.277 0 0.5-0.223 0.5-0.5v-1c0-0.277-0.223-0.5-0.5-0.5h-5c-0.277 0-0.5 0.223-0.5 0.5v1c0 0.277 0.223 0.5 0.5 0.5zm0-3c0.277 0 0.5-0.223 0.5-0.5v-1c0-0.277-0.223-0.5-0.5-0.5h-7c-0.277 0-0.5 0.223-0.5 0.5v1c0 0.277 0.223 0.5 0.5 0.5zm0-3c0.277 0 0.5-0.223 0.5-0.5v-1c0-0.277-0.223-0.5-0.5-0.5h-9c-0.277 0-0.5 0.223-0.5 0.5v1c0 0.277 0.223 0.5 0.5 0.5z"/>
+    "#
+    ),
     ("icons/sun.png", ICON_SUN_PNG),
     ("icons/hina-square.png", APP_ICON_SQUARE),
     ("icons/hina-round.png", APP_ICON_ROUND),
@@ -327,7 +422,7 @@ const PNG_ASSETS: &[(&str, &[u8])] = &[
 impl AssetSource for HinaAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let bytes = svg_bytes(path).or_else(|| {
-            PNG_ASSETS
+            EMBEDDED_ASSETS
                 .iter()
                 .find(|(name, _)| *name == path)
                 .map(|(_, data)| *data)
@@ -339,7 +434,7 @@ impl AssetSource for HinaAssets {
         Ok(SVG_PATHS
             .iter()
             .copied()
-            .chain(PNG_ASSETS.iter().map(|(name, _)| *name))
+            .chain(EMBEDDED_ASSETS.iter().map(|(name, _)| *name))
             .map(SharedString::from)
             .collect())
     }

@@ -426,6 +426,7 @@ pub fn matches_view_indexed(
         return txt(t, "project") == view && visible_done_projs.contains(view);
     }
     match view {
+        "all" => true,
         "inbox" => txt(t, "project") == inbox_id,
         "today" => {
             let due = display_day(t);
@@ -727,6 +728,12 @@ pub struct LocalSettings {
     #[serde(default)]
     pub compact: bool,
     #[serde(default)]
+    pub open_task_sidebar: bool,
+    #[serde(default)]
+    pub pin_details: bool,
+    #[serde(default = "def_home_view")]
+    pub home_view: String,
+    #[serde(default)]
     pub show_completed: bool,
     #[serde(default = "def_true")]
     pub notifications: bool,
@@ -746,6 +753,9 @@ fn def_auto() -> String {
 fn def_square() -> String {
     "square".into()
 }
+fn def_home_view() -> String {
+    "today".into()
+}
 fn def_width() -> f32 {
     1122.0
 }
@@ -756,7 +766,7 @@ fn def_sidebar_width() -> f32 {
     300.0
 }
 fn def_detail_width() -> f32 {
-    375.0
+    360.0
 }
 
 impl Default for LocalSettings {
@@ -773,6 +783,9 @@ impl Default for LocalSettings {
             projects_open: true,
             tags_open: false,
             compact: false,
+            open_task_sidebar: false,
+            pin_details: false,
+            home_view: def_home_view(),
             show_completed: false,
             notifications: true,
             hide_notification_text: true,
@@ -1749,7 +1762,7 @@ mod tests {
         let mut cfg = LocalSettings::decode(r#"{"detail_width":392}"#).unwrap();
         assert_eq!(
             (cfg.window_width, cfg.window_height, cfg.detail_width),
-            (1122., 822., 375.)
+            (1122., 822., 360.)
         );
         assert!(cfg.notifications && cfg.hide_notification_text);
         assert!(!cfg.compact && !cfg.show_completed && cfg.timezone.is_empty());
@@ -1759,6 +1772,11 @@ mod tests {
                 .detail_width,
             410.
         );
+        assert_eq!(cfg.home_view, "today");
+        assert!(!cfg.pin_details && !cfg.open_task_sidebar);
+        cfg.home_view = "all".into();
+        cfg.open_task_sidebar = true;
+        cfg.pin_details = true;
         cfg.detail_width = 392.;
         cfg.compact = true;
         cfg.show_completed = true;

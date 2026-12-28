@@ -40,7 +40,7 @@ pub const LIGHT: Palette = Palette {
     detail_bg: 0xfafafa,
     card_bg: 0xffffff,
     card_hover: 0xe8e8e8,
-    active_bg: 0xe0e0e0,
+    active_bg: 0xdce9f7,
     border: 0xdddddd,
     ink: 0x333333,
     muted: 0x737373,
@@ -53,21 +53,21 @@ pub const LIGHT: Palette = Palette {
 };
 
 pub const DARK: Palette = Palette {
-    sidebar_bg: 0x1e1e1e,
-    main_bg: 0x101010,
-    detail_bg: 0x151515,
+    sidebar_bg: 0x202020,
+    main_bg: 0x181818,
+    detail_bg: 0x1d1d1d,
     card_bg: 0x272727,
     card_hover: 0x333333,
-    active_bg: 0x343434,
+    active_bg: 0x303c48,
     border: 0x393939,
-    ink: 0xeeeeee,
-    muted: 0xbbbbbb,
+    ink: 0xffffff,
+    muted: 0x999999,
     accent: 0x3584e4,
     danger: 0xff6b73,
-    p1: 0xf05d60,
-    p2: 0xf2a34c,
-    p3: 0x5b97e8,
-    p4: 0x333333,
+    p1: 0xff7066,
+    p2: 0xff9a14,
+    p3: 0x5297ff,
+    p4: 0x393939,
 };
 
 pub fn is_dark(pref: ThemePref, appearance: gpui::WindowAppearance) -> bool {

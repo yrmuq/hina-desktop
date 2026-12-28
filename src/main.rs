@@ -26,11 +26,16 @@ mod links;
 mod markdown;
 mod notifications;
 mod photos;
+mod project_dialog;
+mod quick_find;
 mod repeats;
 mod reschedule;
 mod store;
 mod theme;
 mod vault;
+mod view_options;
+mod window;
+use window::{NARROW, content_width, home_view, pinned_width};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -81,7 +86,8 @@ const NAV: &[(&str, &str, u32)] = &[
     ("inbox", "📥", 2),
     ("today", "☀️", 3),
     ("tomorrow", "🌙", 4),
-    ("next", "📆", 5),
+    ("next", "📆", 351),
+    ("all", "☑", 350),
     ("recurring", "🔁", 6),
     ("completed", "✅", 7),
     ("trash", "🗑️", 8),
@@ -220,10 +226,49 @@ mod settings;
 mod sidebar;
 use planner::TaskLayout;
 
+fn save_with_subtask(s: &mut V, mut b: V, title: &str) {
+    // The parent may change its date binding during this edit. Children bypass routing.
+    route(s, &mut b);
+    let mut child = json!({
+        "id": uid(),
+        "project": b["project"],
+        "parent": b["id"],
+        "title": title,
+        "done": false,
+        "priority": 4,
+        "sortOrder": "n"
+    });
+    for k in [
+        "day",
+        "time",
+        "zone",
+        "daily",
+        "repeat",
+        "anchorDay",
+        "priority",
+        "color",
+    ] {
+        if let Some(v) = b.get(k).filter(|x| !x.is_null()) {
+            child[k] = v.clone();
+        }
+    }
+    if let Some(mut rec) = b.get("recurrence").and_then(V::as_object).cloned() {
+        rec.remove("completedCount");
+        rec.remove("consumedCount");
+        child["recurrence"] = V::Object(rec);
+    }
+    apply(s, b, false);
+    apply(s, child, false);
+}
+
 struct Hina {
     dark: bool,
     navigation: Navigation,
+    dragging_window: bool,
+    force_pane: bool,
+    project_emoji_open: bool,
     sidebar_hidden: bool,
+    narrow: bool,
     sidebar_menu: bool,
     resizing_detail: bool,
     detail_section: String,
@@ -257,10 +302,11 @@ struct Hina {
     emoji_group: usize,
     emoji_query: String,
     search_open: bool,
+    find: quick_find::QuickFind,
+    view_options: view_options::ViewOptions,
     sort_menu_open: bool,
     project_menu_open: bool,
     resizing_sidebar: bool,
-    // Persistent search input (shown only when search_open == true)
     search_input: Option<Entity<InputState>>,
     reparent_input: Option<Entity<InputState>>,
     reparent_query: String,
@@ -270,6 +316,7 @@ struct Hina {
     message: String,
     info_banner: String,
     last_undo: Option<LastUndo>,
+    undo_toast: Option<Task<()>>,
     local_migration_dismissed: bool,
     busy: bool,
     caldav_busy: bool,
@@ -301,6 +348,7 @@ struct Hina {
     last_cursor: i64,
     recovery_remaining: i64,
     autostart: bool,
+    keep_adding: bool,
     quick_add_mode: bool,
 }
 
@@ -476,17 +524,6 @@ impl Hina {
         })
         .detach();
 
-        let search_ph = catalog.get(lang_pref, 1).to_owned();
-        let search_input = cx.new(|cx| InputState::new(win, cx).placeholder(search_ph));
-
-        cx.subscribe_in(&search_input, win, |this, input, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                this.search = input.read(cx).value().trim().to_lowercase();
-                cx.notify();
-            }
-        })
-        .detach();
-
         let reparent_ph = catalog.get(lang_pref, 170).to_owned();
         let reparent_input = cx.new(|cx| InputState::new(win, cx).placeholder(reparent_ph));
         cx.subscribe_in(
@@ -510,7 +547,11 @@ impl Hina {
         let mut app = Self {
             dark,
             navigation: Navigation::default(),
-            sidebar_hidden: false,
+            dragging_window: false,
+            force_pane: false,
+            project_emoji_open: false,
+            sidebar_hidden: content_width(win) <= NARROW,
+            narrow: content_width(win) <= NARROW,
             sidebar_menu: false,
             resizing_detail: false,
             detail_section: String::new(),
@@ -533,11 +574,12 @@ impl Hina {
             staging_photos: 0,
             task_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(160.)),
             store,
+            view: home_view(&local_cfg.home_view).into(),
             local_cfg,
             catalog,
             state: std::sync::Arc::new(state),
             screen: "list".into(),
-            view: "today".into(),
+
             selected_task_id: None,
             draft: V::Null,
             md_preview: false,
@@ -551,10 +593,12 @@ impl Hina {
             emoji_group: 6,
             emoji_query: String::new(),
             search_open: false,
+            find: Default::default(),
+            view_options: Default::default(),
             sort_menu_open: false,
             project_menu_open: false,
             resizing_sidebar: false,
-            search_input: Some(search_input),
+            search_input: None,
             reparent_input: Some(reparent_input),
             reparent_query: String::new(),
             focus_handle,
@@ -562,6 +606,7 @@ impl Hina {
             message: String::new(),
             info_banner: String::new(),
             last_undo: None,
+            undo_toast: None,
             local_migration_dismissed: false,
             busy: false,
             caldav_busy: false,
@@ -597,6 +642,7 @@ impl Hina {
             last_cursor: -1,
             recovery_remaining: 0,
             autostart,
+            keep_adding: false,
             quick_add_mode,
         };
         if quick_add_mode {
@@ -624,22 +670,25 @@ impl Hina {
         let theme = Theme::global_mut(cx);
         theme.font_family = "Cantarell".into();
         theme.font_size = px(16.);
+        theme.window_radius = px(14.);
         dark
     }
 
     fn pal(&self) -> Palette {
-        if self.dark && self.view == "today" {
-            Palette {
-                sidebar_bg: 0x15161b,
-                main_bg: 0x0b0b11,
-                card_bg: 0x1c1c22,
-                ..theme::DARK
-            }
-        } else if self.dark {
-            theme::DARK
-        } else {
-            theme::LIGHT
-        }
+        if self.dark { theme::DARK } else { theme::LIGHT }
+    }
+
+    fn inline_active(&self) -> bool {
+        self.screen == "list"
+            && !self.force_pane
+            && !self.local_cfg.open_task_sidebar
+            && self.selected_task_id.as_ref().is_some_and(|id| {
+                self.navigation.positions.get(id).is_some_and(|index| {
+                    self.layout
+                        .as_ref()
+                        .is_some_and(|(_, layout)| layout.contains_task(*index))
+                })
+            })
     }
 
     fn t(&self, id: u32) -> &str {
@@ -664,6 +713,7 @@ impl Hina {
         self.invite_color.clear();
         self.info_banner.clear();
         self.last_undo = None;
+        self.undo_toast = None;
         self.draft = V::Null;
         self.preview = None;
         self.selected_task_id = None;
@@ -672,6 +722,10 @@ impl Hina {
         self.wh_project_ids.clear();
         self.search.clear();
         self.search_open = false;
+        self.search_input = None;
+        self.find = Default::default();
+        self.view_options = Default::default();
+        self.task_list.scroll_to(ListOffset::default());
         self.reparent_query.clear();
         self.collapsed_projects.clear();
         self.collapsed_groups.clear();
@@ -966,6 +1020,8 @@ impl Hina {
     }
 
     fn open_task_detail(&mut self, b: V, win: &mut Window, cx: &mut Context<Self>) {
+        self.force_pane = false;
+        self.message.clear();
         self.detail_section.clear();
         self.original_task = b.clone();
         self.selected_task_id = Some(txt(&b, "id").to_owned());
@@ -978,9 +1034,7 @@ impl Hina {
             ri.update(cx, |s, cx| s.set_value("", win, cx));
         }
         self.init_detail_fields(&b, win, cx);
-        if txt(&b, "title").is_empty()
-            && let Some(fields) = &self.detail_text
-        {
+        if let Some(fields) = &self.detail_text {
             fields[0].read(cx).focus_handle(cx).focus(win, cx);
         } else {
             self.focus_handle.focus(win, cx);
@@ -1074,6 +1128,10 @@ impl Hina {
                 h.busy = false;
                 match result {
                     Ok(r) => {
+                        if !h.leave_detail(cx) {
+                            cx.notify();
+                            return;
+                        }
                         let id = txt(&r, "id").to_owned();
                         if id.parse::<uuid::Uuid>().is_err() || session.credentials(&r).is_err() {
                             h.message = "HINA-DESK04 Invalid response".into();
@@ -1193,6 +1251,7 @@ impl Hina {
     }
 
     fn back(&mut self) {
+        self.project_emoji_open = false;
         self.resizing_detail = false;
         self.cancel_caldav();
         self.preview = None;
@@ -1259,6 +1318,7 @@ impl Hina {
             .iter()
             .filter(|t| {
                 (!self.navigation.inactive.contains(txt(t, "project")) || project_view)
+                    && self.view_options.matches(t)
                     && matches_view_indexed(
                         t,
                         scope,
@@ -1560,49 +1620,23 @@ impl Hina {
         }
         if !sub_title.is_empty() && sub_title.len() <= 2000 {
             let mut s = (*self.state).clone();
-            let mut child = json!({
-                "id": uid(),
-                "project": b["project"],
-                "parent": parent_for_new_sub,
-                "title": sub_title,
-                "done": false,
-                "priority": 4,
-                "sortOrder": "n"
-            });
-            for k in [
-                "day",
-                "time",
-                "zone",
-                "daily",
-                "repeat",
-                "anchorDay",
-                "priority",
-                "color",
-            ] {
-                if let Some(v) = b.get(k).filter(|x| !x.is_null()) {
-                    child[k] = v.clone();
-                }
-            }
-            if let Some(mut rec) = b.get("recurrence").and_then(V::as_object).cloned() {
-                rec.remove("completedCount");
-                rec.remove("consumedCount");
-                child["recurrence"] = V::Object(rec);
-            }
-            apply(&mut s, b, false);
-            apply(&mut s, child, false);
+            save_with_subtask(&mut s, b, &sub_title);
             if !self.save(s) {
                 cx.notify();
                 return;
             }
+            self.expanded_date_tasks.insert(parent_for_new_sub.clone());
+            self.collapsed_tasks.remove(&parent_for_new_sub);
             self.back();
             self.sync(cx);
         } else if !self.apply_and_sync(b, false, true, cx) {
             return;
         }
         if let Some(record) = move_undo {
-            self.last_undo = Some(LastUndo::Single(record));
+            self.show_undo(LastUndo::Single(record), cx);
         }
-        if self.quick_add_mode {
+        if self.quick_add_mode && !self.keep_adding && txt(&self.original_task, "title").is_empty()
+        {
             let wait_online = self.session.is_some();
             if wait_online {
                 cx.spawn(async move |_, cx| {
@@ -1680,7 +1714,7 @@ impl Hina {
                             && h.settings_section == "time"
                             && h.inputs.get(9) == time_editor.as_ref()
                         {
-                            h.settings_section.clear();
+                            h.settings_section = "general".into();
                         }
                         if h.screen == "edit_project"
                             && editing
@@ -1721,6 +1755,17 @@ impl Hina {
         .detach();
     }
 
+    fn show_undo(&mut self, undo: LastUndo, cx: &mut Context<Self>) {
+        self.last_undo = Some(undo);
+        self.undo_toast = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |h, cx| {
+                h.undo_toast = None;
+                cx.notify();
+            });
+        }));
+    }
+
     fn finish_resize(&mut self, cx: &mut Context<Self>) {
         self.resizing_detail = false;
         self.resizing_sidebar = false;
@@ -1739,11 +1784,58 @@ impl Hina {
         ) {
             self.layout = None;
         }
+        let own_branch =
+            op == "toggle_task_collapse" && self.selected_task_id.as_deref() == Some(id);
+        if !own_branch
+            && self.selected_task_id.is_some()
+            && self.screen == "list"
+            && matches!(
+                op,
+                "nav"
+                    | "edit"
+                    | "new_task"
+                    | "add_to"
+                    | "settings"
+                    | "project"
+                    | "subproject"
+                    | "edit_project"
+                    | "share"
+                    | "ics"
+                    | "toggle_sort_menu"
+                    | "open_search"
+                    | "close_search"
+                    | "toggle_group"
+                    | "toggle_task_collapse"
+                    | "toggle_all_subtasks"
+                    | "delete_project"
+                    | "archive_project"
+                    | "section_menu"
+                    | "shared_project"
+                    | "sort"
+            )
+        {
+            let close = op == "edit" && self.selected_task_id.as_deref() == Some(id);
+            if !self.leave_detail(cx) {
+                cx.notify();
+                return;
+            }
+            self.back();
+            self.focus_handle.focus(win, cx);
+            if close {
+                cx.notify();
+                return;
+            }
+        }
         if !matches!(op, "toggle_sort_menu" | "toggle_project_menu") {
             self.sort_menu_open = false;
             self.project_menu_open = false;
         }
         match op {
+            "expand_task" => self.force_pane = true,
+            "home_view" => {
+                self.local_cfg.home_view = home_view(id).to_owned();
+                self.store.save_local_settings(&self.local_cfg);
+            }
             "detail_expand" => self.detail_expanded = !self.detail_expanded,
             "settings_section" => {
                 if self.settings_section == id {
@@ -1752,9 +1844,16 @@ impl Hina {
                     self.settings_section = id.to_owned()
                 }
             }
-            "compact" | "show_completed" | "notifications" | "hide_notification_text" => {
+            "compact"
+            | "show_completed"
+            | "open_task_sidebar"
+            | "pin_details"
+            | "notifications"
+            | "hide_notification_text" => {
                 let setting = match op {
                     "compact" => &mut self.local_cfg.compact,
+                    "open_task_sidebar" => &mut self.local_cfg.open_task_sidebar,
+                    "pin_details" => &mut self.local_cfg.pin_details,
                     "show_completed" => &mut self.local_cfg.show_completed,
                     "notifications" => &mut self.local_cfg.notifications,
                     _ => &mut self.local_cfg.hide_notification_text,
@@ -1771,7 +1870,7 @@ impl Hina {
                     self.local_cfg.timezone = zone;
                     self.store.save_local_settings(&self.local_cfg);
                     self.message.clear();
-                    self.settings_section.clear();
+                    self.settings_section = "general".into();
                 } else {
                     self.message = format!("HINA-DESK13 {}", self.t(229));
                 }
@@ -1800,12 +1899,6 @@ impl Hina {
             "sidebar_menu" => {
                 self.sidebar_menu = !self.sidebar_menu;
             }
-            "labels" => {
-                self.back();
-                self.view = "tags".to_owned();
-                self.search.clear();
-                self.search_open = false;
-            }
             "toggle_sidebar" => self.sidebar_hidden = !self.sidebar_hidden,
             "detail_section" => {
                 if self.detail_section == id {
@@ -1815,19 +1908,22 @@ impl Hina {
                 }
             }
             "nav" => {
+                self.quick_add_mode = false;
                 self.focus_handle.focus(win, cx);
-                if f32::from(win.viewport_size().width) <= 700. {
+                if content_width(win) <= NARROW {
                     self.sidebar_hidden = true;
                 }
                 self.view = id.to_owned();
                 self.screen = "list".into();
                 self.selected_task_id = None;
                 self.detail_text = None;
+                self.find = Default::default();
+                self.view_options = Default::default();
                 self.search_open = false;
+                self.search_input = None;
                 self.search.clear();
-                if let Some(si) = &self.search_input {
-                    si.update(cx, |s, cx| s.set_value("", win, cx));
-                }
+                self.task_list.scroll_to(Default::default());
+                self.layout = None;
                 self.inputs.clear();
                 self.message.clear();
             }
@@ -1836,23 +1932,39 @@ impl Hina {
                     self.back();
                 }
                 self.search_open = true;
-                if f32::from(win.viewport_size().width) <= 700. {
+                if content_width(win) <= NARROW {
                     self.sidebar_hidden = true;
                 }
-                if let Some(si) = &self.search_input {
-                    si.read(cx).focus_handle(cx).focus(win, cx);
-                }
+                let hint = self.t(430).to_owned();
+                let input = cx.new(|cx| InputState::new(win, cx).placeholder(hint));
+                cx.subscribe_in(&input, win, |h, input, ev: &InputEvent, _, cx| {
+                    if h.search_open && matches!(ev, InputEvent::Change) {
+                        h.find_changed(input.read(cx).value().as_ref(), cx);
+                    }
+                })
+                .detach();
+                input.read(cx).focus_handle(cx).focus(win, cx);
+                self.search_input = Some(input);
+                self.find_changed("", cx);
+            }
+            "search_results" => {
+                self.act("close_search", win, cx);
+                self.search = id.trim().to_lowercase();
+                self.view_options = Default::default();
             }
             "close_search" => {
                 self.search_open = false;
+                self.find = Default::default();
+                self.search_input = None;
                 self.search.clear();
-                if let Some(si) = &self.search_input {
-                    si.update(cx, |s, cx| s.set_value("", win, cx));
-                }
+                self.focus_handle.focus(win, cx);
             }
             "toggle_sort_menu" => {
                 self.sort_menu_open = !self.sort_menu_open;
                 self.project_menu_open = false;
+                if self.sort_menu_open {
+                    self.view_options.open();
+                }
             }
             "toggle_project_menu" => {
                 self.project_menu_open = !self.project_menu_open;
@@ -1865,10 +1977,15 @@ impl Hina {
                 }
             }
             "back" => {
+                if self.screen == "list" && !self.leave_detail(cx) {
+                    cx.notify();
+                    return;
+                }
                 self.back();
                 self.focus_handle.focus(win, cx);
             }
             "discard_detail" => {
+                self.quick_add_mode = false;
                 self.back();
                 self.focus_handle.focus(win, cx);
             }
@@ -1876,6 +1993,7 @@ impl Hina {
                 if !self.leave_detail(cx) {
                     return;
                 }
+                self.quick_add_mode = false;
                 self.focus_handle.focus(win, cx);
                 self.resizing_detail = false;
                 self.selected_task_id = None;
@@ -1972,6 +2090,11 @@ impl Hina {
             }
             "toggle_detail_subtasks" => {
                 self.detail_subtasks_open = !self.detail_subtasks_open;
+                if self.detail_subtasks_open
+                    && let Some(input) = self.inputs.get(10)
+                {
+                    input.read(cx).focus_handle(cx).focus(win, cx);
+                }
             }
             "toggle_detail_parent_picker" => {
                 self.detail_parent_picker_open = !self.detail_parent_picker_open;
@@ -2237,6 +2360,7 @@ impl Hina {
                     .detach();
                 }
             }
+            "dismiss_undo" => self.undo_toast = None,
             "undo_last" => {
                 if matches!(&self.last_undo, Some(LastUndo::Single(u)) if u.remote_repeat)
                     && (self.busy || !rows(&self.state, "pending").is_empty())
@@ -2254,6 +2378,7 @@ impl Hina {
                     return;
                 }
                 if let Some(action) = self.last_undo.take() {
+                    self.undo_toast = None;
                     let undo = match action {
                         LastUndo::Single(undo) => undo,
                         LastUndo::Today(batch) => {
@@ -2404,7 +2529,7 @@ impl Hina {
                 self.message.clear();
                 if self.state["id"] == "local" {
                     if self.save(s) {
-                        self.settings_section.clear();
+                        self.settings_section = "general".into();
                     }
                 } else {
                     self.confirmed(
@@ -2827,6 +2952,7 @@ impl Hina {
                     multiple: false,
                     prompt: Some("ICS".into()),
                 });
+                let origin = (self.screen.clone(), self.inputs.first().cloned());
                 let profile = self.state["id"].clone();
                 cx.spawn(async move |this, cx| {
                     let Ok(Ok(Some(files))) = rx.await else {
@@ -2840,7 +2966,12 @@ impl Hina {
                         .spawn(async move { ics::read(&path) })
                         .await;
                     let _ = this.update(cx, |h, cx| {
-                        if profile != h.state["id"] {
+                        if profile != h.state["id"]
+                            || h.screen != origin.0
+                            || h.inputs.first() != origin.1.as_ref()
+                            || h.selected_task_id.is_some()
+                            || h.search_open
+                        {
                             return;
                         }
                         h.back();
@@ -3116,7 +3247,7 @@ impl Hina {
                             h.busy = false;
                             match res {
                                 Ok(_) => {
-                                    h.info_banner = "Saved.".into();
+                                    h.info_banner = h.t(225).to_owned();
                                     h.sync(cx);
                                 }
                                 Err(e) => h.message = e,
@@ -3129,6 +3260,8 @@ impl Hina {
             }
             "invite" if !self.busy => {
                 if let Some(mut session) = self.session.clone() {
+                    let form = self.inputs.first().cloned();
+                    let account = self.state["id"].clone();
                     let mut request = json!({
                         "project": self.view,
                         "share": self.field(0, cx),
@@ -3151,11 +3284,16 @@ impl Hina {
                             .await;
                         let _ = this.update(cx, |h, cx| {
                             h.busy = false;
+                            if h.state["id"] != account {
+                                return;
+                            }
                             h.session = Some(session);
                             if let Err(e) = r {
                                 h.message = e;
                             } else {
-                                h.back();
+                                if h.screen == "share" && h.inputs.first() == form.as_ref() {
+                                    h.back();
+                                }
                                 h.sync(cx);
                             }
                             cx.notify();
@@ -3168,8 +3306,9 @@ impl Hina {
                 self.screen = op.into();
                 self.selected_task_id = None;
                 self.detail_text = None;
-                self.draft = json!({"icon": "📂", "color": "", "description": ""});
+                self.draft = json!({"icon": "", "color": "#3584e4", "description": ""});
                 self.emoji_query.clear();
+                self.project_emoji_open = false;
                 let name_ph = self.t(28).to_owned();
                 let eq_ph = self.t(109).to_owned();
                 let desc_ph = self.t(177).to_owned();
@@ -3196,6 +3335,7 @@ impl Hina {
                     let cur_desc = txt(&p, "description").to_owned();
                     self.draft = p;
                     self.emoji_query.clear();
+                    self.project_emoji_open = false;
                     let name_ph = self.t(28).to_owned();
                     let eq_ph = self.t(109).to_owned();
                     let desc_ph = self.t(177).to_owned();
@@ -3252,6 +3392,15 @@ impl Hina {
                 self.view = "today".into();
                 self.back();
             }
+            "emoji_picker" => self.project_emoji_open = !self.project_emoji_open,
+            "emoji_switch" => {
+                if txt(&self.draft, "icon").is_empty() {
+                    self.draft["icon"] = json!("🚀");
+                } else {
+                    self.draft["icon"] = json!("");
+                    self.project_emoji_open = false;
+                }
+            }
             "emoji_group" => {
                 if let Ok(g) = id.parse::<usize>() {
                     self.emoji_group = g;
@@ -3263,6 +3412,7 @@ impl Hina {
             }
             "pick_emoji" => {
                 self.draft["icon"] = json!(id);
+                self.project_emoji_open = false;
             }
             "proj_color" => {
                 self.draft["color"] = json!(id);
@@ -3270,14 +3420,7 @@ impl Hina {
             "create_project" => {
                 let name = self.field(0, cx).trim().to_owned();
                 if !matches!(name.as_str(), "" | "date" | "inbox") {
-                    let icon = {
-                        let raw = txt(&self.draft, "icon");
-                        if raw.is_empty() {
-                            "📂".to_owned()
-                        } else {
-                            raw.to_owned()
-                        }
-                    };
+                    let icon = txt(&self.draft, "icon").to_owned();
                     let color = txt(&self.draft, "color").to_owned();
                     let description = self.field(2, cx).trim().to_owned();
                     if self.screen == "edit_project" {
@@ -3332,6 +3475,10 @@ impl Hina {
                 }
             }
             "check" | "trash" => {
+                if self.selected_task_id.as_deref() == Some(id) && !self.leave_detail(cx) {
+                    cx.notify();
+                    return;
+                }
                 if let Some(mut t) = rows(&self.state, "tasks")
                     .iter()
                     .find(|t| t["id"] == id)
@@ -3355,7 +3502,7 @@ impl Hina {
                     };
                     let was_selected = self.selected_task_id.as_deref() == Some(id);
                     if self.apply_and_sync(t, false, was_selected, cx) {
-                        self.last_undo = Some(LastUndo::Single(undo));
+                        self.show_undo(LastUndo::Single(undo), cx);
                     }
                 }
             }
@@ -3549,11 +3696,17 @@ impl Hina {
                     .cloned()
                 {
                     self.open_task_detail(child_orig, win, cx);
+                    self.force_pane = true;
                 }
             }
+            "keep_adding" => self.keep_adding = !self.keep_adding,
             "save" | "save_footer" => {
                 if txt(&self.original_task, "title").is_empty() {
-                    self.save_detail(cx)
+                    let project = txt(&self.draft, "project").to_owned();
+                    self.save_detail(cx);
+                    if self.keep_adding && self.selected_task_id.is_none() {
+                        self.open_task_in(Some(&project), win, cx);
+                    }
                 } else if self.leave_detail(cx) {
                     self.back()
                 }
@@ -3647,155 +3800,70 @@ impl Render for Hina {
         let pal = self.pal();
         let now = day(0);
         let next = day(1);
-        let has_detail = self.screen == "list" && self.selected_task_id.is_some();
-        let viewport = f32::from(window.viewport_size().width);
-        let width = self
-            .local_cfg
-            .sidebar_width
-            .clamp(246., 420.)
-            .min((viewport - 300.).max(246.));
-        let workspace = matches!(self.screen.as_str(), "list" | "settings");
-        let narrow = viewport <= 700.;
-        let show_sidebar = !self.sidebar_hidden;
-        let detail_width = if self.detail_expanded {
-            viewport
-        } else {
-            self.local_cfg.detail_width.clamp(350., 660.).min(viewport)
-        };
-        if workspace || show_sidebar {
-            self.navigation
-                .refresh(&self.state, &now, &next, self.local_cfg.show_completed);
+        let viewport = content_width(window);
+        let narrow = viewport <= NARROW;
+        if self.narrow != narrow {
+            self.sidebar_hidden = narrow;
+            self.narrow = narrow;
         }
-        let sidebar = (show_sidebar && !narrow).then(|| self.render_sidebar(pal, width, cx));
+        let show_sidebar = !self.sidebar_hidden;
+        let width = window::sidebar_width(viewport, self.local_cfg.sidebar_width);
+        let corners = gpui_component::window_corner_radii(window, cx);
+        let side_space = if show_sidebar && !narrow { width } else { 0. };
+        let pinned = if self.local_cfg.open_task_sidebar
+            && self.local_cfg.pin_details
+            && (!self.detail_expanded || self.selected_task_id.is_none())
+        {
+            pinned_width(viewport, side_space, self.local_cfg.detail_width)
+        } else {
+            None
+        };
+        let detail_width = pinned.unwrap_or_else(|| {
+            if self.detail_expanded {
+                viewport
+            } else {
+                self.local_cfg.detail_width.clamp(350., 660.).min(viewport)
+            }
+        });
+        let center_width = viewport - side_space - pinned.unwrap_or_default();
+        let dialog = !matches!(self.screen.as_str(), "list" | "settings");
+        self.navigation
+            .refresh(&self.state, &now, &next, self.local_cfg.show_completed);
+        let sidebar = (show_sidebar && !narrow).then(|| {
+            self.render_sidebar(pal, width, cx)
+                .rounded_tl(corners.top_left)
+                .rounded_bl(corners.bottom_left)
+        });
 
-        let cur_project = rows(&self.state, "projects")
-            .iter()
-            .find(|p| p["id"] == self.view)
-            .cloned();
+        let cur_project = (self.project_menu_open || self.screen == "share")
+            .then(|| {
+                rows(&self.state, "projects")
+                    .iter()
+                    .find(|p| p["id"] == self.view)
+                    .cloned()
+            })
+            .flatten();
         let sort_mode = self.state["preferences"]["sortMode"]
             .as_str()
             .unwrap_or("manual")
             .to_owned();
-
-        let (_title_icon, screen_title) = match self.screen.as_str() {
-            "project" => (None, self.t(12).trim_start_matches("+ ").to_owned()),
-            "subproject" => (None, self.t(19).trim_start_matches("+ ").to_owned()),
-            "edit_project" => (None, self.t(21).to_owned()),
-            "share" => (None, self.t(20).to_owned()),
-            "preview" => (
-                None,
-                if txt(&self.draft, "source") == "caldav" {
-                    "CalDAV".into()
-                } else {
-                    "ICS".into()
-                },
-            ),
-            "caldav" => (None, self.t(122).to_owned()),
-            _ => self.nav_parts(&self.view),
-        };
-
-        // Task toolbar
-        let top_bar = if workspace && self.search_open {
-            let mut bar = row()
-                .w_full()
-                .px_3()
-                .py_1()
-                .rounded_xl()
-                .bg(rgb(pal.card_bg))
-                .border_1()
-                .border_color(rgb(pal.border))
-                .gap_2()
-                .child(icons::icon("icons/search.svg", 22., pal.muted));
-            if let Some(si) = &self.search_input {
-                bar = bar.child(div().flex_1().child(Input::new(si)));
-            }
-            bar.child(self.icon_btn("close_search", "icons/close.svg", 22., pal.muted, pal, cx))
-        } else {
-            let mut bar = row()
-                .w_full()
-                .h(px(46.))
-                .px(px(6.))
-                .flex_shrink_0()
-                .gap(px(if narrow { 1. } else { 6. }));
-            bar = if workspace {
-                bar.child(self.icon_btn("toggle_sidebar", "icons/panel.svg", 16., pal.ink, pal, cx))
-            } else {
-                bar.child(self.icon_btn("back", "icons/back.svg", 18., pal.ink, pal, cx))
-            };
-            bar = bar.child(
-                row()
-                    .gap(px(4.))
-                    .flex_1()
-                    .min_w_0()
-                    .font_weight(FontWeight::BOLD)
-                    .child(div().min_w_0().truncate().child(screen_title))
-                    .when(workspace && self.view == "today" && !narrow, |v| {
-                        v.child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(rgb(pal.muted))
-                                .child(self.today_label()),
-                        )
-                    }),
-            );
-            if workspace {
-                bar = bar
-                    .when(!show_sidebar, |v| {
-                        v.child(self.icon_btn(
-                            "open_search",
-                            "icons/search.svg",
-                            16.,
-                            pal.ink,
-                            pal,
-                            cx,
-                        ))
-                    })
-                    .child(self.icon_btn(
-                        "toggle_sort_menu",
-                        "icons/sort.svg",
-                        16.,
-                        pal.ink,
-                        pal,
-                        cx,
-                    ))
-                    .child(self.icon_btn(
-                        "toggle_project_menu",
-                        "icons/more.svg",
-                        16.,
-                        pal.ink,
-                        pal,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id("close-window")
-                            .size(px(24.))
-                            .flex_shrink_0()
-                            .ml(px(if narrow { 0. } else { 17. }))
-                            .mr(px(5.))
-                            .rounded_full()
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .cursor_pointer()
-                            .bg(rgba(if self.dark { 0xffffff1a } else { 0x00000013 }))
-                            .hover(|v| v.bg(rgba(0x88888855)))
-                            .child(icons::icon("icons/x.svg", 13., pal.ink))
-                            .on_click(|_, win, _| win.remove_window()),
-                    );
-            }
-            bar
-        };
 
         let mut center = column()
             .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .px(px(if workspace { 0. } else { 20. }))
             .gap_0()
             .bg(rgb(pal.main_bg))
-            .child(top_bar);
+            .when(!show_sidebar || narrow, |d| {
+                d.rounded_tl(corners.top_left)
+                    .rounded_bl(corners.bottom_left)
+            })
+            .when(pinned.is_none(), |d| {
+                d.rounded_tr(corners.top_right)
+                    .rounded_br(corners.bottom_right)
+            })
+            .child(self.toolbar(window, center_width, cx));
 
         if let Some(task) = rows(&self.state, "drafts").first() {
             center = center.child(
@@ -3811,26 +3879,6 @@ impl Render for Hina {
                         txt(task, "title")
                     )))
                     .child(self.btn("copy", self.t(105).to_owned(), true, pal, cx)),
-            );
-        }
-        if let Some(undo) = &self.last_undo {
-            let undo_title = undo.title().to_owned();
-            center = center.child(
-                row()
-                    .p_2()
-                    .rounded_xl()
-                    .bg(rgb(pal.card_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(undo_title),
-                    )
-                    .child(self.btn("undo_last", self.t(142).to_owned(), true, pal, cx)),
             );
         }
         if self.session.is_some()
@@ -3881,7 +3929,10 @@ impl Render for Hina {
                     .child(self.info_banner.clone()),
             );
         }
-        if !self.message.is_empty() && !has_detail && self.screen != "settings" {
+        if !self.message.is_empty()
+            && (self.selected_task_id.is_none() || self.inline_active())
+            && self.screen == "list"
+        {
             center = center.child(
                 div()
                     .text_sm()
@@ -3890,8 +3941,25 @@ impl Render for Hina {
             );
         }
 
-        if workspace && self.view == "tags" && self.search.is_empty() {
-            let mut tags = column().id("labels").flex_1().overflow_y_scroll();
+        if self.view == "tags" && self.search.is_empty() {
+            let mut tags = column()
+                .id("labels")
+                .flex_1()
+                .px(px(24. + ((center_width - 864.) / 2.).max(0.)))
+                .overflow_y_scroll()
+                .child(
+                    row()
+                        .h(px(42.))
+                        .pl(px(6.))
+                        .gap(px(6.))
+                        .child(sidebar::filter_icon("tags", self.dark))
+                        .child(
+                            div()
+                                .text_size(px(23.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(self.t(214).to_owned()),
+                        ),
+                );
             if self.navigation.tags.is_empty() {
                 tags = tags.child(self.t(222).to_owned());
             }
@@ -3909,15 +3977,60 @@ impl Render for Hina {
                 );
             }
             center = center.child(tags);
-        } else if workspace {
-            center = center.child(self.planner(
-                pal,
-                &now,
-                &next,
-                &sort_mode,
-                window.viewport_size(),
-                cx,
-            ));
+        } else {
+            center = center.child(self.planner(pal, &now, &next, &sort_mode, center_width, cx));
+            if self.undo_toast.is_some()
+                && let Some(undo) = &self.last_undo
+            {
+                let w = (center_width - 106.).clamp(170., 420.);
+                center = center.child(
+                    row()
+                        .absolute()
+                        .occlude()
+                        .left(px(((center_width - w) / 2.)
+                            .min(center_width - w - 82.)
+                            .max(8.)))
+                        .bottom(px(18.))
+                        .w(px(w))
+                        .h(px(46.))
+                        .pl_4()
+                        .pr_2()
+                        .rounded_full()
+                        .shadow_lg()
+                        .bg(rgb(pal.ink))
+                        .text_color(rgb(pal.main_bg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .child(undo.title().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .id("undo-last")
+                                .px_2()
+                                .py_1()
+                                .cursor_pointer()
+                                .rounded_full()
+                                .hover(|v| v.bg(rgba(0x88888844)))
+                                .font_weight(FontWeight::BOLD)
+                                .child(self.t(142).to_owned())
+                                .on_click(cx.listener(|h, _, w, cx| h.act("undo_last", w, cx))),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-undo")
+                                .cursor_pointer()
+                                .p_1()
+                                .rounded_full()
+                                .hover(|v| v.bg(rgba(0x88888844)))
+                                .child(icons::icon("icons/x.svg", 14., pal.main_bg))
+                                .on_click(cx.listener(|h, _, w, cx| h.act("dismiss_undo", w, cx))),
+                        ),
+                );
+            }
             // Floating task capture
             if !bound(&self.state, "inbox").is_empty()
                 && !matches!(self.view.as_str(), "trash" | "completed")
@@ -3925,9 +4038,10 @@ impl Render for Hina {
                 center = center.child(
                     div()
                         .id("fab-new-task")
+                        .occlude()
                         .absolute()
-                        .bottom(px(if narrow { 18. } else { 32. }))
-                        .right(px(if narrow { 18. } else { 32. }))
+                        .bottom(px(if narrow { 18. } else { 26. }))
+                        .right(px(if narrow { 18. } else { 26. }))
                         .size(px(48.))
                         .rounded_full()
                         .bg(rgb(pal.accent))
@@ -3936,53 +4050,31 @@ impl Render for Hina {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icons::icon("icons/plus.svg", 20., 0xffffff))
-                        .on_click(cx.listener(|h, _, w, cx| h.act("new_task", w, cx))),
+                        .hover(|v| v.bg(rgb(0x4995ed)))
+                        .child(icons::icon("icons/plus-large.svg", 16., 0xffffff))
+                        .on_click(cx.listener(|h, _, w, cx| {
+                            cx.stop_propagation();
+                            h.act("new_task", w, cx)
+                        })),
                 );
             }
 
-            // Floating Sort dropdown menu
             if self.sort_menu_open {
-                let mut menu = column()
-                    .id("sort-menu")
-                    .occlude()
-                    .absolute()
-                    .top(px(52.))
-                    .right(px(68.))
-                    .w(px(196.))
-                    .p_1p5()
-                    .gap(px(2.))
-                    .rounded_xl()
-                    .bg(rgb(pal.card_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border))
-                    .shadow_lg();
-                for (mode, label_id) in [
-                    ("manual", 23),
-                    ("date", 24),
-                    ("priority", 25),
-                    ("title", 26),
-                ] {
-                    let active = sort_mode == mode;
-                    let k = format!("sort:{mode}");
-                    let mut item = row()
-                        .id(SharedString::from(format!("sort-opt:{mode}")))
-                        .w_full()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .text_sm()
-                        .text_color(rgb(if active { pal.accent } else { pal.ink }))
-                        .hover(move |s| s.bg(rgb(pal.card_hover)))
-                        .child(div().flex_1().child(self.t(label_id).to_owned()))
-                        .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
-                    if active {
-                        item = item.child(icons::icon("icons/check.svg", 15., pal.accent));
-                    }
-                    menu = menu.child(item);
-                }
-                center = center.child(menu);
+                let menu = self.view_options_menu(pal, cx);
+                center = center
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .id("close-actions")
+                            .occlude()
+                            .on_click(cx.listener(|h, _, _, cx| {
+                                h.sort_menu_open = false;
+                                h.project_menu_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(menu);
             }
 
             // Floating Project overflow (⋮) dropdown menu
@@ -3990,9 +4082,13 @@ impl Render for Hina {
                 let mut menu = column()
                     .id("project-menu")
                     .occlude()
+                    .max_h(px(
+                        (f32::from(window.viewport_size().height) - 100.).max(156.)
+                    ))
+                    .overflow_y_scroll()
                     .absolute()
-                    .top(px(52.))
-                    .right(px(20.))
+                    .top(px(43.))
+                    .right(px(10.))
                     .w(px(210.))
                     .p_1p5()
                     .gap(px(2.))
@@ -4077,22 +4173,62 @@ impl Render for Hina {
                         );
                     }
                 }
-                center = center.child(menu);
+                center = center
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .id("close-actions")
+                            .occlude()
+                            .on_click(cx.listener(|h, _, _, cx| {
+                                h.sort_menu_open = false;
+                                h.project_menu_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(menu);
             }
-        } else {
-            // Modal screens: project / edit_project / subproject / share / preview
+        }
+        let has_selection = self.screen == "list" && self.selected_task_id.is_some();
+        let quick =
+            has_selection && !self.force_pane && txt(&self.original_task, "title").is_empty();
+        let has_detail = has_selection && !quick && !self.inline_active();
+        let mut modal = None;
+        if dialog {
+            let screen_title = match self.screen.as_str() {
+                "project" => self.t(326),
+                "subproject" => self.t(19),
+                "edit_project" => self.t(21),
+                "share" => self.t(111),
+                "preview" if txt(&self.draft, "source") == "caldav" => "CalDAV",
+                "preview" => "ICS",
+                _ => self.t(122),
+            }
+            .to_owned();
+            let is_project = matches!(
+                self.screen.as_str(),
+                "project" | "subproject" | "edit_project"
+            );
             let mut form = column()
                 .id("modal-form")
                 .overflow_y_scroll()
+                .min_h_0()
                 .flex_1()
-                .p_4()
-                .rounded_xl()
-                .bg(rgb(pal.card_bg))
-                .border_1()
-                .border_color(rgb(pal.border))
+                .px_4()
+                .pb_4()
                 .gap_3();
-            for f in &self.inputs {
-                form = form.child(Input::new(f));
+            if !self.message.is_empty() {
+                form = form.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(pal.danger))
+                        .child(self.message.clone()),
+                );
+            }
+            if !is_project {
+                for f in &self.inputs {
+                    form = form.child(Input::new(f));
+                }
             }
             let submit = match self.screen.as_str() {
                 "caldav" => {
@@ -4432,63 +4568,7 @@ impl Render for Hina {
                     "invite"
                 }
                 _ => {
-                    // Project / Subproject / Edit project with full Unicode Emoji Picker & color swatches
-                    let cur_icon = txt(&self.draft, "icon");
-                    form = form.child(
-                        row()
-                            .child(emoji_span(
-                                if cur_icon.is_empty() {
-                                    "📂".to_owned()
-                                } else {
-                                    cur_icon.to_owned()
-                                },
-                                28.,
-                            ))
-                            .child(self.btn("emoji_search", self.t(1).to_owned(), false, pal, cx)),
-                    );
-                    let mut group_row = row().flex_wrap().gap_1();
-                    for (idx, (_, icon, _)) in emoji::GROUPS.iter().enumerate() {
-                        group_row = group_row.child(self.emoji_btn(
-                            &format!("emoji_group:{idx}"),
-                            icon,
-                            18.,
-                            self.emoji_query.is_empty() && self.emoji_group == idx,
-                            pal,
-                            cx,
-                        ));
-                    }
-                    let mut emoji_grid = row().flex_wrap().gap_1();
-                    for em in emoji::list_emojis(self.emoji_group, &self.emoji_query, 64) {
-                        emoji_grid = emoji_grid.child(self.emoji_btn(
-                            &format!("pick_emoji:{em}"),
-                            em,
-                            20.,
-                            cur_icon == em,
-                            pal,
-                            cx,
-                        ));
-                    }
-                    let mut swatches = row().flex_wrap().gap_1();
-                    for hex in theme::COLOR_SWATCHES {
-                        let active = txt(&self.draft, "color") == *hex;
-                        let k = format!("proj_color:{hex}");
-                        let mut dot = div()
-                            .id(SharedString::from(k.clone()))
-                            .w(px(22.))
-                            .h(px(22.))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .border_2()
-                            .border_color(rgb(if active { pal.ink } else { pal.border }))
-                            .on_click(cx.listener(move |h, _, w, cx| h.act(&k, w, cx)));
-                        if let Some(c) = theme::parse_hex_color(hex) {
-                            dot = dot.bg(rgb(c));
-                        } else {
-                            dot = dot.bg(rgb(pal.card_bg));
-                        }
-                        swatches = swatches.child(dot);
-                    }
-                    form = form.child(swatches).child(group_row).child(emoji_grid);
+                    form = form.child(self.project_form(pal, cx));
                     "create_project"
                 }
             };
@@ -4510,15 +4590,45 @@ impl Render for Hina {
                         )
                         .child(self.btn("caldav_cancel", self.t(198).to_owned(), false, pal, cx)),
                 );
-                center = center.child(form);
             } else {
-                let submit_label = if submit == "caldav_fetch" {
-                    self.t(126).to_owned()
-                } else {
-                    self.t(112).to_owned()
+                let submit_label = match submit {
+                    "caldav_fetch" => 126,
+                    "create_project" if self.screen == "edit_project" => 67,
+                    "create_project" => 422,
+                    _ => 112,
                 };
-                center = center.child(form.child(self.btn(submit, submit_label, true, pal, cx)));
+                form = form.child(
+                    div()
+                        .id("submit-dialog")
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .rounded_full()
+                        .bg(rgb(pal.accent))
+                        .text_color(rgb(0xffffff))
+                        .font_weight(FontWeight::BOLD)
+                        .h(px(38.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(0x4995ed)))
+                        .child(self.t(submit_label).to_owned())
+                        .on_click(cx.listener(move |h, _, w, cx| h.act(submit, w, cx))),
+                );
             }
+            modal = Some(
+                column()
+                    .w(px(if is_project { 450. } else { 550. }))
+                    .max_w_full()
+                    .h(px(if is_project { 500. } else { 600. }))
+                    .max_h_full()
+                    .rounded(px(18.))
+                    .overflow_hidden()
+                    .occlude()
+                    .shadow_lg()
+                    .bg(rgb(pal.detail_bg))
+                    .child(self.modal_bar(screen_title, cx))
+                    .child(form),
+            );
         }
 
         let resizing = self.resizing_sidebar;
@@ -4544,7 +4654,13 @@ impl Render for Hina {
                 div()
                     .w(px(if resizing { 2. } else { 1. }))
                     .h_full()
-                    .bg(rgb(if resizing { pal.accent } else { pal.border })),
+                    .bg(rgb(if resizing {
+                        pal.accent
+                    } else if self.dark {
+                        0x141414
+                    } else {
+                        pal.border
+                    })),
             );
 
         let mut layout = div()
@@ -4553,6 +4669,15 @@ impl Render for Hina {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|h, ev: &KeyDownEvent, win, cx| {
                 if ev.keystroke.modifiers.control
+                    && ev.keystroke.key == "z"
+                    && h.screen == "list"
+                    && h.selected_task_id.is_none()
+                    && !h.search_open
+                {
+                    h.act("undo_last", win, cx);
+                    return;
+                }
+                if ev.keystroke.modifiers.control
                     && ev.keystroke.key == "f"
                     && h.screen == "list"
                     && h.selected_task_id.is_none()
@@ -4560,20 +4685,39 @@ impl Render for Hina {
                     h.act("open_search", win, cx);
                     return;
                 }
+                if ev.keystroke.modifiers.control
+                    && ev.keystroke.key == "n"
+                    && h.screen == "list"
+                    && !h.search_open
+                {
+                    h.act("new_task", win, cx);
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
-                    if h.screen == "settings" && !h.settings_section.is_empty() {
-                        h.act("settings_section:", win, cx)
-                    } else if h.screen != "list" {
-                        h.act("back", win, cx)
-                    } else if h.selected_task_id.is_some() {
-                        h.act("close_detail", win, cx)
-                    } else if h.search_open {
-                        h.act("close_search", win, cx)
-                    } else {
+                    if h.project_emoji_open && h.screen != "list" {
+                        h.project_emoji_open = false;
+                        cx.notify();
+                        return;
+                    }
+                    if h.sidebar_menu || h.sort_menu_open || h.project_menu_open {
                         h.sidebar_menu = false;
                         h.sort_menu_open = false;
                         h.project_menu_open = false;
                         cx.notify();
+                        return;
+                    }
+                    if h.screen == "settings" && !h.settings_section.is_empty() {
+                        h.act(h.settings_parent(), win, cx)
+                    } else if h.screen != "list" {
+                        h.act("back", win, cx)
+                    } else if h.selected_task_id.is_some() {
+                        h.act("close_detail", win, cx)
+                    } else if h.search_open || !h.search.is_empty() {
+                        h.act("close_search", win, cx)
+                    } else if h.narrow && !h.sidebar_hidden {
+                        h.act("toggle_sidebar", win, cx);
+                    } else if h.undo_toast.is_some() {
+                        h.act("dismiss_undo", win, cx);
                     }
                     return;
                 }
@@ -4600,8 +4744,30 @@ impl Render for Hina {
             .gap_0()
             .text_color(rgb(pal.ink))
             .bg(rgb(pal.main_bg))
+            .rounded_tl(corners.top_left)
+            .rounded_bl(corners.bottom_left)
+            .rounded_tr(corners.top_right)
+            .rounded_br(corners.bottom_right)
             .when_some(sidebar, |layout, sidebar| layout.child(sidebar))
             .child(center)
+            .when_some(pinned, |layout, w| {
+                layout.child(
+                    div()
+                        .w(px(w))
+                        .flex_shrink_0()
+                        .h_full()
+                        .border_l_1()
+                        .border_color(rgb(pal.border))
+                        .bg(rgb(pal.detail_bg))
+                        .rounded_tr(corners.top_right)
+                        .rounded_br(corners.bottom_right)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(pal.muted))
+                        .child(self.t(420).to_owned()),
+                )
+            })
             .when(show_sidebar && !narrow, |layout| {
                 layout.child(resize_handle)
             })
@@ -4609,6 +4775,10 @@ impl Render for Hina {
                 l.child(
                     div()
                         .id("close-nav")
+                        .rounded_tl(corners.top_left)
+                        .rounded_bl(corners.bottom_left)
+                        .rounded_tr(corners.top_right)
+                        .rounded_br(corners.bottom_right)
                         .absolute()
                         .inset_0()
                         .occlude()
@@ -4616,20 +4786,23 @@ impl Render for Hina {
                         .on_click(cx.listener(|h, _, w, cx| h.act("toggle_sidebar", w, cx))),
                 )
                 .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .h_full()
-                        .occlude()
-                        .child(self.render_sidebar(pal, width, cx)),
+                    div().absolute().left_0().h_full().occlude().child(
+                        self.render_sidebar(pal, width, cx)
+                            .rounded_tl(corners.top_left)
+                            .rounded_bl(corners.bottom_left),
+                    ),
                 )
             });
 
         if has_detail {
-            layout = layout
-                .child(
+            if pinned.is_none() {
+                layout = layout.child(
                     div()
                         .id("editor-shade")
+                        .rounded_tl(corners.top_left)
+                        .rounded_bl(corners.bottom_left)
+                        .rounded_tr(corners.top_right)
+                        .rounded_br(corners.bottom_right)
                         .absolute()
                         .inset_0()
                         .occlude()
@@ -4639,7 +4812,9 @@ impl Render for Hina {
                             linear_color_stop(rgba(0x00000000), 0.8),
                         ))
                         .on_click(cx.listener(|h, _, w, cx| h.act("close_detail", w, cx))),
-                )
+                );
+            }
+            layout = layout
                 .child(
                     column()
                         .id("editor")
@@ -4649,45 +4824,16 @@ impl Render for Hina {
                         .h_full()
                         .w(px(detail_width))
                         .on_drop(cx.listener(|h, paths: &ExternalPaths, _, cx| {
-                            if h.selected_task_id.is_none() || !h.draft.is_object() {
-                                return;
-                            }
-                            let space = 100usize.saturating_sub(rows(&h.draft, "images").len());
-                            let file_paths: Vec<std::path::PathBuf> = paths.paths().to_vec();
-                            if file_paths.is_empty() || space == 0 {
-                                return;
-                            }
-                            let photos = h.store.1.clone();
-                            let profile = txt(&h.state, "id").to_owned();
-                            let task = h.draft["id"].clone();
-                            h.staging_photos += 1;
-                            cx.spawn(async move |this, cx| {
-                                let res = cx
-                                    .background_executor()
-                                    .spawn(async move { photos.stage(&profile, file_paths, space) })
-                                    .await;
-                                let _ = this.update(cx, |h, cx| {
-                                    h.staging_photos -= 1;
-                                    if h.draft["id"] == task {
-                                        match res {
-                                            Ok(files) => {
-                                                let mut images = rows(&h.draft, "images").to_vec();
-                                                images.extend(files);
-                                                h.draft["images"] = json!(images);
-                                                h.message.clear();
-                                            }
-                                            Err(e) => h.message = e,
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
+                            h.stage_dropped_photos(paths, cx)
                         }))
                         .gap_0()
                         .occlude()
-                        .shadow_lg()
+                        .when(pinned.is_none(), |v| v.shadow_lg())
+                        .border_l_1()
+                        .border_color(rgb(pal.border))
                         .bg(rgb(pal.detail_bg))
+                        .rounded_tr(corners.top_right)
+                        .rounded_br(corners.bottom_right)
                         .when(!self.message.is_empty(), |v| {
                             v.child(
                                 div()
@@ -4696,7 +4842,13 @@ impl Render for Hina {
                                     .child(self.message.clone()),
                             )
                         })
-                        .child(self.render_detail_pane(pal, cx).flex_1().min_h_0().w_full()),
+                        .child(self.render_detail_pane(pal, cx).flex_1().min_h_0().w_full())
+                        .with_animation(
+                            "slide-editor",
+                            Animation::new(Duration::from_millis(180))
+                                .with_easing(ease_out_quint()),
+                            move |d, t| d.right(px((t - 1.) * detail_width)),
+                        ),
                 )
                 .when(!self.detail_expanded, |v| {
                     v.child(
@@ -4717,19 +4869,78 @@ impl Render for Hina {
                             ),
                     )
                 });
-        } else if self.screen == "settings" {
-            layout = layout.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p(px(12.))
-                    .bg(rgba(0x00000066))
-                    .occlude()
-                    .child(self.render_settings(pal, cx)),
-            );
+        } else if self.search_open || quick || self.screen == "settings" || modal.is_some() {
+            let mut shade = div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(12.))
+                .occlude()
+                .child(
+                    div()
+                        .id("dialog-backdrop")
+                        .rounded_tl(corners.top_left)
+                        .rounded_bl(corners.bottom_left)
+                        .rounded_tr(corners.top_right)
+                        .rounded_br(corners.bottom_right)
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000066))
+                        .on_click(cx.listener(move |h, _, w, cx| {
+                            h.act(
+                                if quick {
+                                    "close_detail"
+                                } else if h.search_open {
+                                    "close_search"
+                                } else {
+                                    "back"
+                                },
+                                w,
+                                cx,
+                            )
+                        })),
+                );
+            if self.search_open {
+                shade = shade.child(self.render_find(pal, cx));
+            } else if quick {
+                shade = shade.child(
+                    column()
+                        .id("quick-add")
+                        .min_h(px(320.))
+                        .px(px(12.))
+                        .pb(px(12.))
+                        .w(px(550.))
+                        .max_w_full()
+                        .max_h_full()
+                        .overflow_y_scroll()
+                        .rounded(px(18.))
+                        .occlude()
+                        .shadow_lg()
+                        .bg(rgb(pal.detail_bg))
+                        .gap_0()
+                        .child(self.modal_bar(self.t(224).to_owned(), cx))
+                        .when(!self.message.is_empty(), |v| {
+                            v.child(
+                                div()
+                                    .p_2()
+                                    .text_color(rgb(pal.danger))
+                                    .child(self.message.clone()),
+                            )
+                        })
+                        .child(self.inline_editor(pal, cx)),
+                );
+            } else if let Some(dialog) = modal {
+                shade = shade.child(dialog);
+            } else {
+                shade = shade.child(self.render_settings(pal, cx));
+            }
+            layout = layout.child(shade.with_animation(
+                "dialog-fade",
+                Animation::new(Duration::from_millis(155)),
+                |d, t| d.opacity(t),
+            ));
         }
         if self.resizing_detail || self.resizing_sidebar {
             layout = layout.child(
@@ -4741,13 +4952,20 @@ impl Render for Hina {
                     .cursor_col_resize()
                     .on_mouse_move(cx.listener(|h, ev: &MouseMoveEvent, win, cx| {
                         if h.resizing_detail {
-                            h.local_cfg.detail_width = (f32::from(win.viewport_size().width)
-                                - f32::from(ev.position.x))
+                            let padding = gpui_component::window_paddings(win);
+                            h.local_cfg.detail_width = f32::from(
+                                win.viewport_size().width - padding.right - ev.position.x,
+                            )
                             .clamp(350., 660.);
                             cx.notify();
                         }
                         if h.resizing_sidebar {
-                            let w = f32::from(ev.position.x).clamp(246., 420.);
+                            let w = window::sidebar_width(
+                                content_width(win),
+                                f32::from(
+                                    ev.position.x - gpui_component::window_paddings(win).left,
+                                ),
+                            );
                             if (w - h.local_cfg.sidebar_width).abs() > 0.5 {
                                 h.local_cfg.sidebar_width = w;
                                 cx.notify();
@@ -4812,14 +5030,17 @@ fn main() {
             let bounds = Bounds::centered(
                 None,
                 size(
-                    px(cfg.window_width.clamp(760., 2400.)),
-                    px(cfg.window_height.clamp(520., 1600.)),
+                    px(cfg.window_width.clamp(360., 3840.)),
+                    px(cfg.window_height.clamp(360., 2160.)),
                 ),
                 cx,
             );
             cx.open_window(
                 WindowOptions {
                     app_id: Some(APP_ID.into()),
+                    window_decorations: Some(WindowDecorations::Client),
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_min_size: Some(size(px(360.), px(360.))),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some(APP_NAME.into()),
@@ -4843,6 +5064,7 @@ fn main() {
                                                 let _ = this.update(app, |h, cx| {
                                                     if request[0] == 1
                                                         && h.screen == "list"
+                                                        && !h.search_open
                                                         && h.selected_task_id.is_none()
                                                     {
                                                         h.open_new_task(win, cx);
@@ -4860,6 +5082,10 @@ fn main() {
                         }
                         Hina::new(quick_add, win, cx)
                     });
+                    let weak = view.downgrade();
+                    win.on_window_should_close(cx, move |_, cx| {
+                        weak.update(cx, |h, cx| h.leave_detail(cx)).unwrap_or(true)
+                    });
                     cx.new(|cx| Root::new(view, win, cx))
                 },
             )
@@ -4870,7 +5096,27 @@ fn main() {
 
 #[cfg(test)]
 mod ui_tests {
-    use super::{Undo, json};
+    use super::{Undo, json, save_with_subtask, store};
+    #[test]
+    fn new_subtask_inherits_the_final_bound_project() {
+        for (project, day, expected) in [("inbox", "2026-01-02", "date"), ("date", "", "inbox")] {
+            let mut s = store::empty();
+            save_with_subtask(
+                &mut s,
+                json!({"id":"p","project":project,"title":"P","day":day,"priority":2}),
+                "C",
+            );
+            let tasks = store::rows(&s, "tasks");
+            assert_eq!(tasks.len(), 2);
+            assert!(
+                tasks
+                    .iter()
+                    .all(|t| t["project"] == expected && t["day"] == day && t["priority"] == 2)
+            );
+            assert_eq!(tasks[1]["parent"], "p");
+        }
+    }
+
     #[test]
     fn undo_completion_preserves_concurrent_changes() {
         let undo = Undo {

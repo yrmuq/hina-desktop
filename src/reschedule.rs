@@ -1,5 +1,10 @@
+use super::view_options::ViewOptions;
 use super::*;
-use chrono::{DateTime, Local, NaiveDate, NaiveTime};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime};
+use gpui_component::{
+    button::Button,
+    popover::{Popover, PopoverState},
+};
 use std::collections::HashMap;
 
 struct Shift {
@@ -66,14 +71,14 @@ impl<'a> Scope<'a> {
     }
 }
 
-// "Today" is a calendar day in the viewer's time zone, as in display_day().
+// The overdue cutoff and target are both calendar days in the viewer's zone.
 // A task at 00:30 in another zone can need tomorrow's date there to show up today.
-fn new_day(task: &V, today: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+fn new_day(task: &V, today: NaiveDate, target: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
     let old: NaiveDate = txt(task, "day").parse().ok()?;
     let time = txt(task, "time");
     let zone = txt(task, "zone");
     if time.is_empty() || zone.is_empty() {
-        return (old < today).then_some((old, today));
+        return (old < today && old != target).then_some((old, target));
     }
     let clock = NaiveTime::parse_from_str(time, "%H:%M").ok()?;
     let local_day = |day: NaiveDate| {
@@ -85,40 +90,46 @@ fn new_day(task: &V, today: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
         )
     };
     let shown = local_day(old)?;
-    if shown >= today {
+    if shown >= today || shown == target {
         return None;
     }
-    let mut next = old.checked_add_signed(today - shown)?;
+    let mut next = old.checked_add_signed(target - shown)?;
     // An offset change can shift the local date. Skip impossible wall-time mappings.
     for _ in 0..3 {
         let projected = local_day(next)?;
-        if projected == today {
+        if projected == target {
             return Some((old, next));
         }
-        next = next.checked_add_signed(today - projected)?;
+        next = next.checked_add_signed(target - projected)?;
     }
     None
 }
 
-pub(super) fn can_move(state: &V, now: &str) -> bool {
+pub(super) fn can_move(state: &V, now: &str, options: &ViewOptions) -> bool {
     let Ok(today) = now.parse::<NaiveDate>() else {
         return false;
     };
     let scope = Scope::new(state);
     rows(state, "tasks")
         .iter()
-        .any(|t| scope.includes(t) && new_day(t, today).is_some())
+        .any(|t| scope.includes(t) && options.matches(t) && new_day(t, today, today).is_some())
 }
 
 impl Batch {
-    fn plan(state: &V, today: NaiveDate, label: &str) -> Option<Self> {
+    fn plan(
+        state: &V,
+        today: NaiveDate,
+        target: NaiveDate,
+        label: &str,
+        options: &ViewOptions,
+    ) -> Option<Self> {
         let scope = Scope::new(state);
         let mut changes = HashMap::new();
         for task in rows(state, "tasks") {
-            if !scope.includes(task) {
+            if !scope.includes(task) || !options.matches(task) {
                 continue;
             }
-            let Some((old, new)) = new_day(task, today) else {
+            let Some((old, new)) = new_day(task, today, target) else {
                 continue;
             };
             let change = Shift {
@@ -182,12 +193,187 @@ impl Batch {
     }
 }
 
+/// One date selector for inline tasks, detail panes and overdue batches.
+/// The month cursor exists only while the popover is on screen.
+pub(super) fn date_picker(
+    h: &Hina,
+    pal: Palette,
+    cx: &Context<Hina>,
+    id: &'static str,
+    trigger: Button,
+    selected: Option<NaiveDate>,
+    on_pick: impl Fn(&mut Hina, NaiveDate, &mut Window, &mut Context<Hina>) + 'static,
+) -> Popover {
+    let owner = cx.weak_entity();
+    let on_pick = std::rc::Rc::new(on_pick);
+    let weekdays = h.t(343).to_owned();
+    let months = h.t(375).to_owned();
+    let shortcuts = [3, 4, 374].map(|key| h.t(key).to_owned());
+    Popover::new(id)
+        .trigger(trigger)
+        .anchor(Anchor::TopRight)
+        .content(move |_, w, cx| {
+            let today = Local::now().date_naive();
+            let cursor = w.use_keyed_state(id, cx, |_, _| {
+                selected.unwrap_or(today).with_day(1).unwrap()
+            });
+            let month = *cursor.read(cx);
+            let name = months
+                .split_whitespace()
+                .nth(month.month0() as usize)
+                .unwrap_or_default();
+            let pick = |day: NaiveDate| {
+                let owner = owner.clone();
+                let on_pick = on_pick.clone();
+                cx.listener(move |popup: &mut PopoverState, _: &ClickEvent, w, cx| {
+                    popup.dismiss(w, cx);
+                    _ = owner.update(cx, |h, cx| {
+                        on_pick(h, day, w, cx);
+                        cx.notify();
+                    });
+                })
+            };
+            let step = |next: bool| {
+                let cursor = cursor.clone();
+                let (key, icon, target) = if next {
+                    (
+                        "month-next",
+                        "icons/chevron-right.svg",
+                        month.checked_add_months(chrono::Months::new(1)),
+                    )
+                } else {
+                    (
+                        "month-previous",
+                        "icons/chevron-left.svg",
+                        month.checked_sub_months(chrono::Months::new(1)),
+                    )
+                };
+                row()
+                    .id(key)
+                    .size(px(30.))
+                    .justify_center()
+                    .rounded_full()
+                    .child(icons::icon(icon, 16., pal.ink))
+                    .when_some(target, |d, month| {
+                        d.cursor_pointer()
+                            .hover(move |d| d.bg(rgb(pal.card_hover)))
+                            .on_click(move |_, _, cx| {
+                                cursor.update(cx, |date, cx| {
+                                    *date = month;
+                                    cx.notify();
+                                })
+                            })
+                    })
+            };
+            let mut menu = column().gap_0().text_size(px(14.)).text_color(rgb(pal.ink));
+            for (i, (days, icon, color)) in [
+                (0, "icons/star-outline.svg", 0x27ad69),
+                (1, "icons/sunrise.svg", 0xf29631),
+                (7, "icons/month.svg", 0xa35ac4),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                menu = menu.child(
+                    row()
+                        .id(("date-shortcut", i))
+                        .w_full()
+                        .h(px(30.))
+                        .px_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(rgb(pal.card_hover)))
+                        .child(icons::icon(icon, 16., color))
+                        .child(shortcuts[i].clone())
+                        .on_click(pick(today + chrono::Days::new(days))),
+                );
+            }
+            menu = menu
+                .child(
+                    row()
+                        .pt_1()
+                        .mt_1()
+                        .border_t_1()
+                        .border_color(rgb(pal.border))
+                        .child(step(false))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_center()
+                                .font_weight(FontWeight::BOLD)
+                                .child(format!("{name} {}", month.year())),
+                        )
+                        .child(step(true)),
+                )
+                .child(
+                    row()
+                        .h(px(24.))
+                        .gap_0()
+                        .text_size(px(12.))
+                        .text_color(rgb(pal.muted))
+                        .children(
+                            weekdays
+                                .split_whitespace()
+                                .map(|d| div().text_center().w(px(32.)).child(d.to_owned())),
+                        ),
+                );
+            let offset = month.weekday().num_days_from_monday() as i64;
+            for week in 0usize..6 {
+                let mut line = row().gap_0();
+                for weekday in 0..7 {
+                    let ix = week * 7 + weekday;
+                    let day = month.checked_add_signed(chrono::Duration::days(ix as i64 - offset));
+                    let cell = row().size(px(32.)).justify_center().rounded_full();
+                    line = line.child(if let Some(day) = day {
+                        cell.id(("date-day", ix))
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(rgb(pal.card_hover)).text_color(rgb(pal.ink)))
+                            .when(day.month() != month.month(), |d| {
+                                d.text_color(rgb(pal.muted))
+                            })
+                            .when(day == today, |d| {
+                                d.font_weight(FontWeight::BOLD).text_color(rgb(pal.accent))
+                            })
+                            .when(selected == Some(day), |d| {
+                                d.bg(rgb(pal.accent)).text_color(rgb(0xffffff))
+                            })
+                            .child(day.day().to_string())
+                            .on_click(pick(day))
+                            .into_any_element()
+                    } else {
+                        cell.into_any_element()
+                    });
+                }
+                menu = menu.child(line);
+            }
+            menu
+        })
+}
+
 impl Hina {
     pub(super) fn reschedule_today(&mut self, cx: &mut Context<Self>) {
-        if self.view != "today" || !self.search.is_empty() {
+        self.reschedule_to(Local::now().date_naive(), cx);
+    }
+
+    pub(super) fn reschedule_to(&mut self, target: NaiveDate, cx: &mut Context<Self>) {
+        if self.screen != "list"
+            || self.view != "today"
+            || !self.search.is_empty()
+            || !self.leave_detail(cx)
+        {
             return;
         }
-        let Some(batch) = Batch::plan(&self.state, Local::now().date_naive(), self.t(341)) else {
+        if self.selected_task_id.is_some() {
+            self.back();
+        }
+        let today = Local::now().date_naive();
+        let label = if target == today {
+            self.t(341).to_owned()
+        } else {
+            format!("{} · {target}", self.t(371))
+        };
+        let Some(batch) = Batch::plan(&self.state, today, target, &label, &self.view_options)
+        else {
             return;
         };
         let Some(next) = batch.apply(&self.state, false) else {
@@ -195,7 +381,7 @@ impl Hina {
             return;
         };
         if self.save(next) {
-            self.last_undo = Some(LastUndo::Today(batch));
+            self.show_undo(LastUndo::Today(batch), cx);
             self.sync(cx);
         }
     }
@@ -208,17 +394,24 @@ impl Hina {
         if self.save(next) {
             self.sync(cx);
         } else {
-            self.last_undo = Some(LastUndo::Today(batch));
+            self.show_undo(LastUndo::Today(batch), cx);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, V, display_day, empty, json, rows};
+    use super::{Batch, V, ViewOptions, can_move, display_day, empty, json, rows};
 
     fn plan(state: &V) -> Batch {
-        Batch::plan(state, "2026-06-18".parse().unwrap(), "Today").unwrap()
+        Batch::plan(
+            state,
+            "2026-06-18".parse().unwrap(),
+            "2026-06-18".parse().unwrap(),
+            "Today",
+            &ViewOptions::default(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -248,7 +441,16 @@ mod tests {
         let mut expected = state.clone();
         expected["tasks"][0]["day"] = json!("2026-06-18");
         assert_eq!(moved, expected);
-        assert!(Batch::plan(&moved, "2026-06-18".parse().unwrap(), "").is_none());
+        assert!(
+            Batch::plan(
+                &moved,
+                "2026-06-18".parse().unwrap(),
+                "2026-06-18".parse().unwrap(),
+                "",
+                &ViewOptions::default(),
+            )
+            .is_none()
+        );
         assert_eq!(batch.apply(&moved, true).unwrap(), state);
     }
 
@@ -266,7 +468,61 @@ mod tests {
             assert_eq!(t["time"], state["tasks"][i]["time"]);
             assert_eq!(t["zone"], state["tasks"][i]["zone"]);
         }
-        assert!(Batch::plan(&moved, "2026-06-18".parse().unwrap(), "").is_none());
+        assert!(
+            Batch::plan(
+                &moved,
+                "2026-06-18".parse().unwrap(),
+                "2026-06-18".parse().unwrap(),
+                "",
+                &ViewOptions::default(),
+            )
+            .is_none()
+        );
+        assert_eq!(batch.apply(&moved, true).unwrap(), state);
+    }
+
+    #[test]
+    fn later_target_never_sweeps_in_today_or_future_tasks() {
+        let mut state = empty();
+        state["tasks"] = json!([
+            {"id":"late","project":"date","day":"2026-06-08","time":"00:30","zone":"+1400"},
+            {"id":"current","project":"date","day":"2026-06-18"},
+            {"id":"future","project":"date","day":"2026-06-20"}
+        ]);
+        let batch = Batch::plan(
+            &state,
+            "2026-06-18".parse().unwrap(),
+            "2026-07-07".parse().unwrap(),
+            "Later",
+            &ViewOptions::default(),
+        )
+        .unwrap();
+        let moved = batch.apply(&state, false).unwrap();
+        assert_eq!(display_day(&moved["tasks"][0]), "2026-07-07");
+        assert_eq!(rows(&moved, "tasks")[1..], rows(&state, "tasks")[1..]);
+        assert_eq!(batch.apply(&moved, true).unwrap(), state);
+    }
+
+    #[test]
+    fn only_overdue_tasks_matching_active_filters_are_rescheduled() {
+        let mut state = empty();
+        state["tasks"] = json!([
+            {"id":"p","project":"date","day":"2026-06-08","priority":1},
+            {"id":"tag","project":"date","day":"2026-06-06","tags":["work"]},
+            {"id":"hidden","project":"date","day":"2026-06-04","priority":2},
+            {"id":"done","project":"date","day":"2026-06-04","priority":1,"done":true}
+        ]);
+        let mut options = ViewOptions::default();
+        options.priorities.insert(1);
+        options.labels.insert("work".into());
+        let today = "2026-06-18".parse().unwrap();
+        assert!(can_move(&state, "2026-06-18", &options));
+        let batch = Batch::plan(&state, today, today, "Today", &options).unwrap();
+        let moved = batch.apply(&state, false).unwrap();
+        assert_eq!(moved["tasks"][0]["day"], "2026-06-18");
+        assert_eq!(moved["tasks"][1]["day"], "2026-06-18");
+        assert_eq!(rows(&moved, "tasks")[2..], rows(&state, "tasks")[2..]);
+        assert!(!can_move(&moved, "2026-06-18", &options));
         assert_eq!(batch.apply(&moved, true).unwrap(), state);
     }
 

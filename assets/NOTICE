@@ -167,3 +167,11 @@ License:  CC0-1.0
  .
  On Debian systems, the complete text of the CC0 1.0 Universal license can be
  found in "/usr/share/common-licenses/CC0-1.0".
+
+Planlet symbolic icons, adapted for Hina in src/icons.rs
+Alain Yoyce Meza Huaman and Planlet contributors
+https://github.com/skyarse/Planlet/tree/fecf9500d15b1498e30ea72f3cea72842fac39e2/data/resources/icons
+GNU General Public License version 3 (see LICENSE)
+Derived from the symbolic SVGs for mailbox, month, check-round-outline,
+star-outline-thick, tag-outline, plus-large, dock-left, dock-right and
+view-sort-descending-rtl. The paths are rounded and use Hina's theme colors.

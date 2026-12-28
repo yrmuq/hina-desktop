@@ -1,3 +1,6 @@
+#[path = "inline.rs"]
+mod inline;
+
 use super::*;
 use chrono::Datelike;
 use gpui_component::{Sizable as _, scroll::ScrollableElement as _};
@@ -115,11 +118,58 @@ impl Hina {
         self.detail_text = Some([0usize, 3].map(|i| {
             cx.new(|cx| {
                 TextareaState::new(win, cx)
-                    .auto_grow(2, 7)
-                    .placeholder(labels[i].clone())
+                    .auto_grow(if i == 0 { 1 } else { 3 }, 7)
+                    .placeholder(if i == 3 {
+                        self.t(299).to_owned()
+                    } else {
+                        labels[i].clone()
+                    })
                     .default_value(values[i].clone())
             })
         }));
+    }
+
+    pub(super) fn stage_dropped_photos(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let Some(task) = self.selected_task_id.clone() else {
+            return;
+        };
+        let space = 100usize.saturating_sub(rows(&self.draft, "images").len());
+        if self.draft["id"] != task || paths.paths().is_empty() {
+            return;
+        }
+        if paths.paths().len() > space {
+            self.message = self.t(418).to_owned();
+            cx.notify();
+            return;
+        }
+        let paths = paths.paths().to_vec();
+        let photos = self.store.1.clone();
+        let profile = txt(&self.state, "id").to_owned();
+        self.staging_photos += 1;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { photos.stage(&profile, paths, space) })
+                .await;
+            let _ = this.update(cx, |h, cx| {
+                h.staging_photos -= 1;
+                if h.selected_task_id.as_ref() == Some(&task) && h.draft["id"] == task {
+                    match result {
+                        // Recheck because a file chooser or a second drop may have finished first.
+                        Ok(files) if rows(&h.draft, "images").len() + files.len() <= 100 => {
+                            let mut images = rows(&h.draft, "images").to_vec();
+                            images.extend(files);
+                            h.draft["images"] = V::Array(images);
+                            h.message.clear();
+                        }
+                        Ok(_) => h.message = h.t(418).to_owned(),
+                        Err(error) => h.message = error,
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn leave_detail(&mut self, cx: &mut Context<Self>) -> bool {
@@ -145,7 +195,7 @@ impl Hina {
     ) -> Stateful<Div> {
         let key = action.to_owned();
         row()
-            .id(SharedString::from(format!("detail:{key}")))
+            .id(SharedString::from(format!("detail:{key}:{icon}")))
             .size(px(34.))
             .flex_shrink_0()
             .justify_center()
@@ -336,20 +386,37 @@ impl Hina {
             reminders.push(self.detail_reminder(v))
         }
         let icon = |action: &str, glyph| self.detail_icon(action, glyph, pal, cx);
+        let parent = txt(&self.draft, "parent");
+        let parent_title = self
+            .navigation
+            .positions
+            .get(parent)
+            .and_then(|&idx| rows(&self.state, "tasks").get(idx))
+            .map(|task| txt(task, "title"));
+        let back = if parent_title.is_some() {
+            format!("openchild:{parent}")
+        } else {
+            "close_detail".into()
+        };
         let header = row()
             .h(px(46.))
             .px(px(6.))
             .gap(px(3.))
             .flex_shrink_0()
-            .child(icon("close_detail", "icons/chevron-left.svg"))
+            .child(icon(&back, "icons/chevron-left.svg"))
             .child(
-                div()
+                self.window_drag("detail-drag", cx)
+                    .h_full()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .flex()
+                    .items_center()
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(16.))
-                    .child(or_default(project_name.clone(), 27)),
+                    .child(div().min_w_0().truncate().child(or_default(
+                        parent_title.unwrap_or(&project_name).to_owned(),
+                        27,
+                    ))),
             )
             .child(icon(
                 "detail_section:actions",
@@ -362,15 +429,15 @@ impl Hina {
                 } else {
                     "icons/maximize-2.svg"
                 },
-            ));
-        let compact = !self.detail_expanded && self.local_cfg.detail_width <= 365.;
-        let padding = if compact { 12. } else { 18. };
-        let gap = px(if compact { 8. } else { 12. });
+            ))
+            .child(icon("close_detail", "icons/chevron-right.svg"));
+        let padding = 18.;
+        let gap = px(12.);
         let mut pane = column()
             .gap_0()
             .flex_shrink_0()
             .pl(px(padding))
-            .pr(px(padding + 10.))
+            .pr(px(padding))
             .pb(px(24.));
         let mut actions = column()
             .id("detail-actions")
@@ -423,7 +490,7 @@ impl Hina {
                             290,
                             self.t(if self.draft["done"] == true { 7 } else { 291 })
                                 .to_owned(),
-                            "icons/circle-check-big.svg",
+                            "icons/check-round.svg",
                         ))
                         .child(prop(
                             "project",
@@ -434,7 +501,12 @@ impl Hina {
                 )
                 .child(
                     pair()
-                        .child(prop("date", 292, self.detail_date(cx), "icons/star.svg"))
+                        .child(prop(
+                            "date",
+                            292,
+                            self.detail_date(cx),
+                            "icons/star-outline.svg",
+                        ))
                         .child(prop(
                             "priority",
                             33,
@@ -448,7 +520,7 @@ impl Hina {
                             "tags",
                             214,
                             or_default(self.field(4, cx), 297),
-                            "icons/tag.svg",
+                            "icons/tag-outline.svg",
                         ))
                         .child(prop(
                             "remind",
@@ -488,27 +560,32 @@ impl Hina {
                     .child(info_parts.join(" · ")),
             );
         }
-        pane = pane.child(self.detail_heading(299));
+        pane = pane.child(self.detail_heading(299).child(icon(
+            "md_toggle",
+            if self.md_preview {
+                "icons/pencil.svg"
+            } else {
+                "icons/text.svg"
+            },
+        )));
         if self.md_preview {
-            pane = pane
-                .child(
-                    card(pal)
-                        .p(px(12.))
-                        .child(markdown::render_markdown(&self.field(3, cx), pal)),
-                )
-                .child(self.btn("md_toggle", self.t(54).to_owned(), true, pal, cx));
+            pane = pane.child(
+                card(pal)
+                    .p(px(12.))
+                    .child(markdown::render_markdown(&self.field(3, cx), pal)),
+            );
         } else if let Some(text) = &self.detail_text {
             pane = pane.child(textarea(&text[1], 15.5, pal));
         }
         pane = pane
             .child(
                 self.detail_heading(55)
-                    .child(icon("toggle_detail_subtasks", "icons/plus.svg")),
+                    .child(icon("toggle_detail_subtasks", "icons/plus-large.svg")),
             )
             .child(self.detail_subtasks(pal, cx));
         pane = pane.child(
             self.detail_heading(301)
-                .child(icon("photos", "icons/plus.svg")),
+                .child(icon("photos", "icons/plus-large.svg")),
         );
         if rows(&self.draft, "images").is_empty() {
             pane = pane.child(self.detail_empty("photos", 302, pal, cx));
@@ -656,8 +733,6 @@ impl Hina {
             .gap_0()
             .flex_shrink_0()
             .overflow_hidden()
-            .border_l_1()
-            .border_color(rgb(pal.border))
             .bg(rgb(pal.detail_bg))
             .text_color(rgb(pal.ink))
             .child(header)
@@ -679,18 +754,6 @@ impl Hina {
         let my_proj = txt(&self.draft, "project");
         let all_detail_tasks = rows(&self.state, "tasks");
         let detail_children_map = &self.navigation.children;
-        if !parent_id_str.is_empty()
-            && let Some(&idx) = self.navigation.positions.get(&parent_id_str)
-        {
-            let par_title = txt(&all_detail_tasks[idx], "title");
-            pane = pane.child(self.btn(
-                &format!("openchild:{parent_id_str}"),
-                format!("← {par_title}"),
-                false,
-                pal,
-                cx,
-            ));
-        }
         let rq = &self.reparent_query;
         if self.detail_parent_picker_open {
             let mut my_descs: HashSet<&str> = HashSet::new();
@@ -761,6 +824,7 @@ impl Hina {
                 .then_with(|| txt(a, "title").cmp(txt(b, "title")))
         });
         if !detail_kids.is_empty() {
+            let (now, next) = (day(0), day(1));
             let mut stack = column()
                 .gap_0()
                 .px(px(12.))
@@ -772,6 +836,7 @@ impl Hina {
                 let done = item["done"] == true;
                 let check = format!("child:{sid}");
                 let open = format!("openchild:{sid}");
+                let priority = theme::priority_color(&pal, item["priority"].as_i64().unwrap_or(4));
                 let toggle = row()
                     .id(SharedString::from(check.clone()))
                     .size(px(18.))
@@ -779,7 +844,7 @@ impl Hina {
                     .justify_center()
                     .rounded(px(6.))
                     .border_2()
-                    .border_color(rgb(if done { pal.accent } else { pal.border }))
+                    .border_color(rgb(if done { pal.accent } else { priority }))
                     .cursor_pointer()
                     .hover(move |d| d.border_color(rgb(pal.accent)))
                     .when(done, |d| {
@@ -787,16 +852,26 @@ impl Hina {
                             .child(icons::icon("icons/check.svg", 14., 0xffffff))
                     })
                     .on_click(cx.listener(move |h, _, w, cx| h.act(&check, w, cx)));
-                let day = txt(item, "day");
-                let label = div()
+                let badge = self
+                    .navigation
+                    .positions
+                    .get(sid)
+                    .and_then(|&idx| self.schedule_badge(item, &now, &next, pal, idx));
+                let label = row()
                     .id(SharedString::from(open.clone()))
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .gap(px(6.))
                     .cursor_pointer()
-                    .text_size(px(17.))
-                    .child(txt(item, "title").to_owned())
-                    .when(!day.is_empty(), |d| d.child(format!(" · {day}")))
+                    .text_size(px(16.))
+                    .when_some(badge, |r, badge| r.child(badge))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(txt(item, "title").to_owned()),
+                    )
                     .on_click(cx.listener(move |h, _, w, cx| h.act(&open, w, cx)));
                 stack = stack.child(
                     row()
@@ -834,6 +909,9 @@ impl Hina {
                 let pid = txt(p, "id");
                 let name = txt(p, "name");
                 let active = self.draft["project"] == pid;
+                if !active && (self.navigation.inactive.contains(pid) || p["hidden"] == true) {
+                    continue;
+                }
                 let k = format!("pick:{pid}");
                 let (icon_opt, text_lbl) = if matches!(name, "date" | "inbox") {
                     self.nav_parts(name)
@@ -869,6 +947,12 @@ impl Hina {
             // Date + Time + Quick dates
             if self.inputs.len() > 2 {
                 pane = pane
+                    .when(
+                        self.force_pane
+                            || (!self.inline_active()
+                                && !txt(&self.original_task, "title").is_empty()),
+                        |d| d.child(self.task_date_picker(pal, cx)),
+                    )
                     .child(
                         row()
                             .child(div().flex_1().child(Input::new(&self.inputs[1])))

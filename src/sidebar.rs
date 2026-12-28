@@ -1,31 +1,113 @@
 use super::*;
+use gpui_component::{
+    menu::{ContextMenuExt, PopupMenuItem},
+    scroll::ScrollableElement,
+};
+use navigation::ProjectEntry;
+use std::f32::consts::{FRAC_PI_6, TAU};
 
-const TILES: [(&str, u32, &str, u32, u32); 6] = [
-    ("inbox", 2, "icons/inbox.svg", 0x3186ef, 0xd6e2f0),
-    ("today", 3, "icons/star.svg", 0x18b96a, 0xd6ede0),
-    ("next", 5, "icons/calendar.svg", 0x9d3dc3, 0xe4d8e8),
-    ("recurring", 209, "icons/repeat.svg", 0xed383c, 0xf2d6d7),
-    ("tags", 214, "icons/tag.svg", 0xa0683c, 0xe7ded8),
-    ("completed", 7, "icons/done.svg", 0xef7900, 0xf4e0ce),
+const FILTERS: [(&str, u32); 6] = [
+    ("inbox", 2),
+    ("today", 3),
+    ("next", 351),
+    ("completed", 7),
+    ("all", 350),
+    ("tags", 214),
 ];
 
-fn mix(base: u32, tint: u32, percent: u32) -> u32 {
-    let component = |shift: u32| {
-        let a = (base >> shift) & 255;
-        let b = (tint >> shift) & 255;
-        ((a * (100 - percent) + b * percent + 50) / 100) << shift
-    };
-    component(16) | component(8) | component(0)
+pub(super) fn filter_icon(key: &str, dark: bool) -> Div {
+    filter_symbol(key, dark, false)
 }
 
-fn symbol(icon: &'static str, color: u32) -> Div {
-    div()
-        .size(px(20.))
+fn filter_symbol(key: &str, dark: bool, selected: bool) -> Div {
+    let (path, night, day) = match key {
+        "inbox" => ("icons/mailbox.svg", 0x99c1f1, 0x3584e4),
+        "today" => ("icons/star-outline.svg", 0x33d17a, 0x33d17a),
+        "next" => ("icons/month.svg", 0xdc8add, 0x9141ac),
+        "completed" => ("icons/check-round.svg", 0xffbe6f, 0xff7800),
+        "all" => ("icons/check-round.svg", 0x99c1f1, 0x3584e4),
+        "tomorrow" => ("icons/sunrise.svg", 0xf6d32d, 0xe5a50a),
+        "recurring" => ("icons/repeat.svg", 0xff7b63, 0xe01b24),
+        "trash" => ("icons/trash.svg", 0xc0bfbc, 0x77767b),
+        _ => ("icons/tag-outline.svg", 0xcdab8f, 0x986a44),
+    };
+    let tint = if dark { night } else { day };
+    let icon = icons::icon(path, 16., tint);
+    let tile = div()
+        .size(px(22.))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .child(icons::icon(icon, 16., color))
+        .rounded(px(6.))
+        .bg(rgba((tint << 8) | 38));
+    if selected {
+        tile.child(icon.with_animation(
+            "filter-turn",
+            Animation::new(Duration::from_millis(700)).with_max_fps(60.),
+            |icon, phase| {
+                let angle = -FRAC_PI_6 * (TAU * phase).sin();
+                icon.with_transformation(Transformation::rotate(radians(angle)))
+            },
+        ))
+    } else {
+        tile.child(icon)
+    }
+}
+
+fn project_ring(color: u32, fraction: f32) -> Div {
+    let ring = div()
+        .size(px(20.))
+        .rounded_full()
+        .border_2()
+        .border_color(rgb(color))
+        .flex()
+        .items_center()
+        .justify_center();
+    if fraction <= 0. {
+        return ring;
+    }
+    if fraction >= 1. {
+        return ring.child(div().size(px(12.)).rounded_full().bg(rgb(color)));
+    }
+    ring.child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let center = bounds.center();
+                let radius = px(6.);
+                let angle = TAU * fraction;
+                let mut pie = PathBuilder::fill();
+                pie.move_to(center);
+                pie.line_to(center - point(px(0.), radius));
+                pie.arc_to(
+                    point(radius, radius),
+                    px(0.),
+                    fraction > 0.5,
+                    true,
+                    center + point(radius * angle.sin(), -radius * angle.cos()),
+                );
+                pie.close();
+                if let Ok(path) = pie.build() {
+                    window.paint_path(path, rgb(color));
+                }
+            },
+        )
+        .size(px(12.)),
+    )
+}
+
+fn label(text: &str) -> Div {
+    div().flex_1().min_w_0().truncate().child(text.to_owned())
+}
+
+fn badge(n: usize, color: u32) -> Div {
+    div()
+        .flex_shrink_0()
+        .text_size(px(14.))
+        .line_height(px(17.))
+        .text_color(rgb(color))
+        .child(n.to_string())
 }
 
 impl Hina {
@@ -57,59 +139,72 @@ impl Hina {
         width: f32,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let hover = if self.dark { 0x2c2c2c } else { 0xe7e7e7 };
-        div()
+        let pal = self.pal();
+        let size = match key {
+            "sidebar_menu" => 20.,
+            "open_search" | "sync" => 17.,
+            _ => 16.,
+        };
+        let button = div()
             .id(key)
+            .occlude()
             .flex_shrink_0()
             .w(px(width))
             .h(px(34.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(7.))
+            .rounded(px(9.))
             .cursor_pointer()
-            .hover(move |d| d.bg(rgb(hover)))
-            .child(icons::icon(icon, 16., color))
-            .on_click(cx.listener(move |h, _, w, cx| h.act(key, w, cx)))
+            .hover(move |d| d.bg(rgb(pal.card_hover)))
+            .child(icons::icon(icon, size, color));
+        if key == "sidebar_menu" {
+            let open = self.sidebar_menu;
+            return button
+                .when(open, |d| d.bg(rgb(pal.card_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |h, _, w, cx| {
+                        if !open {
+                            h.act(key, w, cx);
+                        }
+                    }),
+                );
+        }
+        button.on_click(cx.listener(move |h, _, w, cx| h.act(key, w, cx)))
     }
 
     pub(super) fn drawer_row(
         &self,
         key: &str,
         selected: bool,
-        badge: Option<usize>,
+        count: Option<usize>,
         content: Div,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let action = key.to_owned();
-        let hover = if self.dark { 0x2c2c2c } else { 0xe7e7e7 };
-        let active = if self.dark { 0x353535 } else { 0xe0e0e0 };
+        let pal = self.pal();
         row()
             .id(SharedString::from(action.clone()))
             .relative()
             .w_full()
-            .h(px(30.))
+            .h(px(28.))
             .flex_shrink_0()
-            .rounded(px(7.))
+            .rounded(px(9.))
             .pl(px(3.))
-            .pr(px(12.))
-            .gap(px(9.))
+            .pr(px(15.))
+            .gap(px(6.))
             .cursor_pointer()
-            .text_size(px(16.))
+            .text_size(px(17.))
             .line_height(px(21.))
             .font_weight(FontWeight::NORMAL)
-            .when(selected, |d| d.bg(rgb(active)))
-            .when(!selected, |d| d.hover(move |s| s.bg(rgb(hover))))
+            .when(selected, |d| d.bg(rgb(pal.active_bg)))
+            .when(!selected, |d| {
+                d.hover(move |s| s.bg(rgba((pal.active_bg << 8) | 166)))
+            })
             .child(content.flex_1().min_w_0().gap(px(9.)))
-            .when_some(badge.filter(|count| *count > 0), |d, count| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(13.))
-                        .line_height(px(17.))
-                        .text_color(rgb(if self.dark { 0xaaaaaa } else { 0x888888 }))
-                        .child(count.to_string()),
-                )
+            .when_some(count.filter(|count| *count > 0), |d, n| {
+                d.child(badge(n, pal.muted))
             })
             .on_click(cx.listener(move |h, _, w, cx| h.act(&action, w, cx)))
     }
@@ -117,25 +212,28 @@ impl Hina {
     fn rail_project(
         &self,
         p: &V,
-        depth: usize,
-        has_children: bool,
-        moves: (bool, bool),
+        item: ProjectEntry,
         pal: Palette,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement + use<> {
         let id = txt(p, "id");
-        let selected = matches!(self.screen.as_str(), "list" | "settings") && self.view == id;
+        let selected = self.view == id;
         let collapsed = self.collapsed_projects.contains(id);
         let color = theme::parse_hex_color(txt(p, "color"));
         let emoji = txt(p, "icon");
         let mut mark = div()
             .relative()
             .flex_shrink_0()
-            .size(px(20.))
+            .size(px(22.))
             .flex()
             .items_center()
             .justify_center();
-        if !emoji.is_empty() {
+        if emoji.is_empty() {
+            mark = mark.child(project_ring(
+                color.unwrap_or(pal.muted),
+                self.navigation.fraction_done(id),
+            ));
+        } else {
             mark = mark.child(emoji_span(emoji.to_owned(), 16.));
             if let Some(tint) = color {
                 mark = mark.child(
@@ -150,57 +248,38 @@ impl Hina {
                         .bg(rgb(tint)),
                 );
             }
-        } else if let Some(tint) = color {
-            mark = mark.child(
-                div()
-                    .size_full()
-                    .rounded_full()
-                    .p(px(2.))
-                    .bg(rgb(tint))
-                    .child(
-                        div()
-                            .size_full()
-                            .rounded_full()
-                            .p(px(2.))
-                            .bg(rgb(pal.sidebar_bg))
-                            .child(div().size_full().rounded_full().bg(rgb(tint))),
-                    ),
-            );
-        } else {
-            mark = mark.child(icons::icon("icons/folder.svg", 16., pal.muted));
         }
-        let bg = match (self.dark, selected) {
-            (true, true) => 0x353535,
-            (false, true) => 0xe0e0e0,
-            (true, false) => 0x2c2c2c,
-            (false, false) => 0xe7e7e7,
-        };
-        if has_children {
+        let count = self.navigation.totals.get(id).copied();
+        let content = row()
+            .pl(px(item.depth.min(6) as f32 * 12.))
+            .child(mark)
+            .child(label(txt(p, "name")).ml(px(-3.)));
+        let mut entry = self
+            .drawer_row(&format!("nav:{id}"), selected, count, content, cx)
+            .group("rail-project")
+            .h(px(30.))
+            .pr(px(12.));
+        if item.has_children {
             let toggle = format!("toggle_collapse:{id}");
-            mark = mark.child(
+            entry = entry.child(
                 div()
                     .id(SharedString::from(toggle.clone()))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
+                    .size(px(18.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
-                    .bg(rgb(bg))
+                    .rounded(px(5.))
                     .cursor_pointer()
-                    .when(!collapsed, |d| {
-                        d.invisible().group_hover("rail-project", |s| s.visible())
-                    })
+                    .hover(move |d| d.bg(rgb(pal.card_hover)))
                     .child(icons::icon(
                         if collapsed {
                             "icons/chevron-right.svg"
                         } else {
                             "icons/chevron-down.svg"
                         },
-                        16.,
-                        pal.ink,
+                        13.,
+                        pal.muted,
                     ))
                     .on_click(cx.listener(move |h, _, w, cx| {
                         cx.stop_propagation();
@@ -208,475 +287,462 @@ impl Hina {
                     })),
             );
         }
-        let content = row().pl(px(depth.min(5) as f32 * 18.)).child(mark).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(txt(p, "name").to_owned()),
-        );
-        let count = self
-            .navigation
-            .totals
-            .get(id)
-            .or_else(|| self.navigation.counts.get(id))
-            .copied();
-        let entry = self
-            .drawer_row(&format!("nav:{id}"), selected, count, content, cx)
-            .group("rail-project");
-        if !moves.0 && !moves.1 {
-            return entry;
-        }
-        let mut reorder = row()
-            .absolute()
-            .right(px(4.))
-            .top(px(2.))
-            .h(px(26.))
-            .gap_0()
-            .rounded(px(6.))
-            .bg(rgb(bg))
-            .invisible()
-            .group_hover("rail-project", |d| d.visible());
-        for (op, label, enabled) in [
-            ("move_proj_up", "↑", moves.0),
-            ("move_proj_down", "↓", moves.1),
-        ] {
-            if !enabled {
-                continue;
+        if item.can_move_up || item.can_move_down {
+            let mut reorder = row()
+                .absolute()
+                .right(px(if item.has_children { 36. } else { 6. }))
+                .top(px(2.))
+                .h(px(26.))
+                .gap_0()
+                .rounded(px(6.))
+                .bg(rgb(pal.active_bg))
+                .invisible()
+                .group_hover("rail-project", |d| d.visible());
+            for (op, icon, enabled) in [
+                ("move_proj_up", "icons/chevron-up.svg", item.can_move_up),
+                (
+                    "move_proj_down",
+                    "icons/chevron-down.svg",
+                    item.can_move_down,
+                ),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let key = format!("{op}:{id}");
+                reorder = reorder.child(
+                    div()
+                        .id(SharedString::from(key.clone()))
+                        .w(px(23.))
+                        .h_full()
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(rgb(pal.card_bg)))
+                        .child(icons::icon(icon, 14., pal.ink))
+                        .on_click(cx.listener(move |h, _, w, cx| {
+                            cx.stop_propagation();
+                            h.act(&key, w, cx);
+                        })),
+                );
             }
-            let key = format!("{op}:{id}");
-            reorder = reorder.child(
+            entry = entry.child(reorder);
+        }
+        let owner = cx.weak_entity();
+        let id = id.to_owned();
+        entry.context_menu(move |mut menu, _, cx| {
+            let Some(view) = owner.upgrade() else {
+                return menu;
+            };
+            let app = view.read(cx);
+            let Some(project) = rows(&app.state, "projects").iter().find(|p| p["id"] == id) else {
+                return menu;
+            };
+            for (op, title) in [
+                ("edit_project", 21),
+                ("subproject", 19),
+                ("share", 20),
+                (
+                    "archive_project",
+                    if project["archived"] == true {
+                        139
+                    } else {
+                        138
+                    },
+                ),
+            ] {
+                if op == "share" && app.session.is_none() {
+                    continue;
+                }
+                let handle = owner.clone();
+                let target = id.clone();
+                menu = menu.item(PopupMenuItem::new(app.t(title).to_owned()).on_click(
+                    move |_, window, cx| {
+                        let _ = handle.update(cx, |h, cx| {
+                            h.act(&format!("nav:{target}"), window, cx);
+                            if h.view == target && h.selected_task_id.is_none() {
+                                h.act(op, window, cx);
+                            }
+                        });
+                    },
+                ));
+            }
+            menu
+        })
+    }
+
+    fn source_header(&self, shared: bool, pal: Palette, cx: &Context<Self>) -> Div {
+        let online = self.session.is_some();
+        let login = txt(&self.state, "login");
+        let title = if shared {
+            self.t(353)
+        } else if login.is_empty() {
+            self.t(320)
+        } else {
+            login
+        };
+        let open = shared || self.local_cfg.projects_open;
+        let mut line = row()
+            .id(if shared {
+                "shared-section-settings"
+            } else {
+                "toggle-projects-section"
+            })
+            .group("rail-section")
+            .flex_1()
+            .min_w_0()
+            .gap(px(4.))
+            .h_full()
+            .cursor_pointer()
+            .child(
+                column()
+                    .gap_0()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::BOLD)
+                            .child(title.to_owned()),
+                    )
+                    .when(!shared, |d| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_size(px(14.))
+                                .line_height(px(19.))
+                                .text_color(rgb(pal.muted))
+                                .child(if online { APP_NAME } else { self.t(354) }.to_owned()),
+                        )
+                    }),
+            );
+        if !shared {
+            line = line.child(
                 div()
-                    .id(SharedString::from(key.clone()))
-                    .w(px(23.))
-                    .h_full()
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(pal.ink))
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(rgb(pal.card_bg)))
-                    .child(label)
-                    .on_click(cx.listener(move |h, _, w, cx| {
-                        cx.stop_propagation();
-                        h.act(&key, w, cx);
-                    })),
+                    .when(open, |d| {
+                        d.invisible().group_hover("rail-section", |s| s.visible())
+                    })
+                    .child(icons::icon(
+                        if open {
+                            "icons/chevron-down.svg"
+                        } else {
+                            "icons/chevron-right.svg"
+                        },
+                        14.,
+                        pal.muted,
+                    )),
             );
         }
-        entry.child(reorder)
+        let pending = rows(&self.state, "pending").len() + rows(&self.state, "create").len();
+        let action = if shared {
+            "settings"
+        } else {
+            "toggle_projects_section"
+        };
+        row()
+            .flex_shrink_0()
+            .gap_0()
+            .ml(px(3.))
+            .pl(px(3.))
+            .pr(px(3.))
+            .mt(px(18.))
+            .mb(px(9.))
+            .h(px(if shared { 37. } else { 51. }))
+            .pb(px(5.))
+            .border_b_1()
+            .border_color(rgb(pal.border))
+            .child(line.on_click(cx.listener(move |h, _, w, cx| h.act(action, w, cx))))
+            .when(online && !shared, |d| {
+                d.when(pending > 0, |d| d.child(badge(pending, pal.muted)))
+                    .child(self.rail_button(
+                        "sync",
+                        "icons/refresh-cw.svg",
+                        if self.busy { pal.accent } else { pal.ink },
+                        28.,
+                        cx,
+                    ))
+            })
+            .when(!shared || online, |d| {
+                d.child(self.rail_button(
+                    if shared { "shared_project" } else { "project" },
+                    "icons/plus-large.svg",
+                    pal.ink,
+                    28.,
+                    cx,
+                ))
+            })
+    }
+
+    fn sidebar_popup(&self, width: f32, pal: Palette, cx: &Context<Self>) -> Stateful<Div> {
+        let online = self.session.is_some();
+        let mut popup = column()
+            .id("sidebar-popup")
+            .absolute()
+            .top(px(42.))
+            .right(px(6.))
+            .w(px((width - 12.).min(262.)))
+            .max_h(relative(0.84))
+            .overflow_y_scroll()
+            .gap_0()
+            .p(px(6.))
+            .rounded(px(12.))
+            .bg(rgb(pal.card_bg))
+            .shadow_lg()
+            .border_1()
+            .border_color(rgb(pal.border))
+            .occlude()
+            .on_mouse_down_out(cx.listener(|h, _, _, cx| {
+                h.sidebar_menu = false;
+                cx.notify();
+            }));
+        for (action, title, icon) in [
+            ("menu_settings", 13, "icons/settings.svg"),
+            ("nav:tomorrow", 4, "icons/sunrise.svg"),
+            ("nav:recurring", 209, "icons/repeat.svg"),
+            ("menu_project", 326, "icons/plus-large.svg"),
+            ("shared_project", 352, "icons/users.svg"),
+            ("ics", 101, "icons/calendar.svg"),
+            (
+                "toggle_tags_section",
+                if self.local_cfg.tags_open { 325 } else { 324 },
+                "icons/tag-outline.svg",
+            ),
+            ("sync", 102, "icons/refresh-cw.svg"),
+            ("toggle_archived_section", 322, "icons/archive.svg"),
+            ("menu_trash", 8, "icons/trash.svg"),
+        ] {
+            if (matches!(action, "sync" | "shared_project") && !online)
+                || (action == "ics" && (self.busy || bound(&self.state, "inbox").is_empty()))
+            {
+                continue;
+            }
+            if matches!(
+                action,
+                "nav:tomorrow" | "menu_project" | "toggle_archived_section"
+            ) {
+                popup = popup.child(
+                    div()
+                        .h(px(1.))
+                        .flex_shrink_0()
+                        .my(px(5.))
+                        .mx(px(5.))
+                        .bg(rgb(pal.border)),
+                );
+            }
+            let n = match action {
+                "nav:tomorrow" => self.navigation.counts.get("tomorrow").copied(),
+                "nav:recurring" => self.navigation.counts.get("recurring").copied(),
+                "toggle_archived_section" => Some(self.navigation.archived.len()),
+                "menu_trash" => self.navigation.counts.get("trash").copied(),
+                _ => None,
+            };
+            popup = popup.child(
+                self.drawer_row(
+                    action,
+                    false,
+                    n,
+                    row()
+                        .child(icons::icon(icon, 16., pal.ink))
+                        .child(label(self.t(title))),
+                    cx,
+                )
+                .h(px(32.))
+                .pl(px(7.))
+                .pr(px(7.))
+                .text_size(px(16.)),
+            );
+        }
+        popup
     }
 
     pub(super) fn render_sidebar(&self, pal: Palette, width: f32, cx: &Context<Self>) -> Div {
-        let online = self.session.is_some();
-        let ink = if self.dark { 0xeeeeee } else { 0x333333 };
-        let faint = if self.dark { 0xaaaaaa } else { 0x888888 };
-        let line = if self.dark { 0x3e3e3e } else { 0xd2d2d2 };
-        let compact = width <= 276.;
-        let gap = if compact { 7. } else { 9. };
-        let count = |key: &str| self.navigation.counts.get(key).copied().unwrap_or_default();
+        let search_x = if width < 236. { 35. } else { 47. };
         let header = row()
+            .relative()
             .h(px(46.))
             .flex_shrink_0()
-            .justify_end()
-            .gap(px(8.))
-            .pr(px(5.))
-            .child(self.rail_button("open_search", "icons/search.svg", ink, 34., cx))
-            .child(self.rail_button("sidebar_menu", "icons/menu.svg", ink, 34., cx));
+            .gap_0()
+            .child(
+                self.window_drag("sidebar-drag", cx)
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().font_weight(FontWeight::BOLD).child(APP_NAME)),
+            )
+            .child(
+                div().absolute().left(px(15.)).top(px(15.)).child(
+                    img(if self.local_cfg.icon_style == "round" {
+                        "icons/hina-round.png"
+                    } else {
+                        "icons/hina-square.png"
+                    })
+                    .size(px(16.)),
+                ),
+            )
+            .child(
+                self.rail_button("open_search", "icons/search.svg", pal.ink, 34., cx)
+                    .absolute()
+                    .left(px(search_x))
+                    .top(px(6.)),
+            )
+            .child(
+                self.rail_button("sidebar_menu", "icons/more.svg", pal.ink, 34., cx)
+                    .absolute()
+                    .right(px(6.))
+                    .top(px(6.)),
+            );
         let mut menu = column()
             .id("navigation")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .pt(px(6.))
-            .pb(px(8.))
-            .pl(px(15.))
-            .pr(px(15.))
+            .pt(px(12.))
+            .pb(px(12.))
+            .px(px(12.))
             .gap_0();
-        for (index, pair) in TILES.chunks(2).enumerate() {
-            let mut strip = row()
-                .w_full()
-                .h(px(58.))
-                .flex_shrink_0()
-                .gap(px(gap))
-                .when(index != 0, |d| d.mt(px(gap)));
-            for &(key, label, icon, tint, light) in pair {
-                let active = matches!(self.screen.as_str(), "list" | "settings")
-                    && (self.view == key || (key == "tags" && self.view.starts_with("tag:")));
-                let n = if key == "tags" {
-                    self.navigation.tags.len()
-                } else {
-                    count(key)
-                };
-                let color = if self.dark {
-                    mix(tint, 0xffffff, 14)
-                } else {
-                    tint
-                };
-                let bg = if self.dark {
-                    mix(pal.sidebar_bg, tint, 15)
-                } else {
-                    light
-                };
-                let over = mix(bg, tint, 10);
-                let action = if key == "tags" {
-                    "labels".to_owned()
-                } else {
-                    format!("nav:{key}")
-                };
-                strip = strip.child(
-                    column()
-                        .id(SharedString::from(format!("tile:{key}")))
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .gap(px(1.))
-                        .rounded(px(9.))
-                        .pt(px(8.))
-                        .px(px(if compact { 8. } else { 11. }))
-                        .cursor_pointer()
-                        .bg(rgb(bg))
-                        .hover(move |d| d.bg(rgb(over)))
-                        .text_color(rgb(color))
-                        .text_size(px(if compact { 15. } else { 16. }))
-                        .font_weight(FontWeight::BOLD)
-                        .child(
-                            row()
-                                .w_full()
-                                .h(px(18.))
-                                .line_height(px(18.))
-                                .gap_0()
-                                .justify_between()
-                                .child(icons::icon(icon, 16., color))
-                                .when(n > 0 || key == "tags", |r| r.child(n.to_string())),
-                        )
-                        .child(
-                            div()
-                                .h(px(21.))
-                                .line_height(px(21.))
-                                .min_w_0()
-                                .truncate()
-                                .when(key == "today" && self.navigation.late, |d| d.pr(px(10.)))
-                                .child(self.t(label).to_owned()),
-                        )
-                        .when(key == "today" && self.navigation.late, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(9.))
-                                    .right(px(12.))
-                                    .size(px(9.))
-                                    .rounded_full()
-                                    .bg(rgb(0xff6357)),
-                            )
-                        })
-                        .when(active, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .top(px(-2.))
-                                    .bottom(px(-2.))
-                                    .left(px(-2.))
-                                    .right(px(-2.))
-                                    .rounded(px(11.))
-                                    .border_2()
-                                    .border_color(rgb(mix(pal.sidebar_bg, tint, 64))),
-                            )
-                        })
-                        .on_click(cx.listener(move |h, _, w, cx| h.act(&action, w, cx))),
-                );
-            }
-            menu = menu.child(strip);
+        for (key, title) in FILTERS.into_iter().chain(
+            [("tomorrow", 4), ("recurring", 209), ("trash", 8)]
+                .into_iter()
+                .filter(|(key, _)| self.view == *key),
+        ) {
+            let selected = self.view == key || (key == "tags" && self.view.starts_with("tag:"));
+            let count = self.navigation.counts.get(key).copied();
+            let action = format!("nav:{key}");
+            let content = row()
+                .child(filter_symbol(key, self.dark, selected))
+                .child(label(self.t(title)));
+            menu = menu.child(
+                self.drawer_row(&action, selected, count, content, cx)
+                    .mb(px(3.)),
+            );
         }
-        let heading = || {
-            row()
-                .w_full()
-                .flex_shrink_0()
-                .gap_0()
-                .pl(px(3.))
-                .pr(px(2.))
-                .text_size(px(16.))
-                .line_height(px(21.))
-                .font_weight(FontWeight::BOLD)
-        };
-        let link =
-            |key: &str, label: u32, icon: &'static str, selected: bool, badge: Option<usize>| {
-                self.drawer_row(
-                    key,
-                    selected,
-                    badge,
-                    row().child(symbol(icon, ink)).child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(self.t(label).to_owned()),
-                    ),
-                    cx,
-                )
-            };
-        menu = menu
-            .child(
-                heading()
-                    .mt(px(8.))
-                    .h(px(34.))
-                    .child(self.t(212).to_owned()),
-            )
-            .child(link(
-                "nav:tomorrow",
-                4,
-                "icons/sunrise.svg",
-                matches!(self.screen.as_str(), "list" | "settings") && self.view == "tomorrow",
-                Some(count("tomorrow")),
-            ))
-            .child(link("settings", 13, "icons/settings.svg", false, None));
         if self.local_cfg.tags_open {
-            for (tag, n) in &self.navigation.tags {
+            for (tag, count) in &self.navigation.tags {
                 let key = format!("tag:{tag}");
+                let content = row()
+                    .pl(px(14.))
+                    .child(icons::icon("icons/tag-outline.svg", 16., pal.muted))
+                    .child(label(tag));
                 menu = menu.child(
                     self.drawer_row(
                         &format!("nav:{key}"),
-                        matches!(self.screen.as_str(), "list" | "settings") && self.view == key,
-                        Some(*n),
-                        row()
-                            .child(symbol("icons/tag.svg", faint))
-                            .child(div().flex_1().min_w_0().truncate().child(tag.clone())),
+                        self.view == key,
+                        Some(*count),
+                        content,
                         cx,
-                    ),
+                    )
+                    .mb(px(3.)),
                 );
             }
         }
-
-        let open = self.local_cfg.projects_open;
-        menu = menu.child(
-            heading()
-                .mt(px(8.))
-                .mb(px(6.))
-                .h(px(35.))
-                .border_b_1()
-                .border_color(rgb(line))
-                .child(
-                    row()
-                        .id("toggle-projects-section")
-                        .group("rail-section")
-                        .flex_1()
-                        .h_full()
-                        .min_w_0()
-                        .cursor_pointer()
-                        .gap(px(4.))
-                        .child(div().min_w_0().truncate().child(self.t(320).to_owned()))
-                        .child(
-                            div()
-                                .when(open, |d| {
-                                    d.invisible().group_hover("rail-section", |s| s.visible())
-                                })
-                                .child(icons::icon(
-                                    if open {
-                                        "icons/chevron-down.svg"
-                                    } else {
-                                        "icons/chevron-right.svg"
-                                    },
-                                    14.,
-                                    faint,
-                                )),
-                        )
-                        .on_click(
-                            cx.listener(|h, _, w, cx| h.act("toggle_projects_section", w, cx)),
-                        ),
-                )
-                .child(self.rail_button("project", "icons/plus.svg", faint, 28., cx)),
-        );
-        let mut active = Vec::new();
-        let mut archived = Vec::new();
-        let inbox = bound(&self.state, "inbox");
-        let date = bound(&self.state, "date");
-        for p in rows(&self.state, "projects") {
-            let id = txt(p, "id");
-            if p["deleted"] == true
-                || matches!(txt(p, "name"), "date" | "inbox")
-                || id == inbox
-                || id == date
-            {
-                continue;
-            }
-            if p["archived"] == true {
-                archived.push(p);
-            } else {
-                active.push(p);
-            }
-        }
-        let mut personal = Vec::new();
-        let mut shared = Vec::new();
-        let mut in_shared = false;
-        let mut ends = std::collections::HashMap::new();
-        for (p, depth, kids) in navigation::project_tree(&active, &self.collapsed_projects) {
-            if depth == 0 {
-                in_shared = self.project_is_shared(p);
-            }
-            let target = if in_shared {
-                &mut shared
-            } else {
-                &mut personal
-            };
-            let id = txt(p, "id");
-            ends.entry((in_shared, txt(p, "parent")))
-                .or_insert((id, id))
-                .1 = id;
-            target.push((p, depth, kids));
-        }
-        let project_entry = |(p, depth, kids): (&V, usize, bool), is_shared: bool| {
-            let (first, last) = ends[&(is_shared, txt(p, "parent"))];
-            let id = txt(p, "id");
-            self.rail_project(p, depth, kids, (id != first, id != last), pal, cx)
-        };
-        if open {
-            for item in personal {
-                menu = menu.child(project_entry(item, false));
-            }
-        }
-        if online || !shared.is_empty() {
-            let login = txt(&self.state, "login");
-            let pending = rows(&self.state, "pending").len() + rows(&self.state, "create").len();
-            let account = column()
-                .id("rail-account")
-                .flex_1()
-                .min_w_0()
-                .gap_0()
-                .cursor_pointer()
-                .child(
-                    div()
-                        .line_height(px(20.))
-                        .truncate()
-                        .child(if login.is_empty() { self.t(71) } else { login }.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .line_height(px(17.))
-                        .text_color(rgb(faint))
-                        .font_weight(FontWeight::NORMAL)
-                        .truncate()
-                        .child(format!("{APP_NAME} · {}", self.t(321))),
-                )
-                .on_click(cx.listener(|h, _, w, cx| h.act("settings", w, cx)));
-            menu = menu.child(
-                heading()
-                    .mt(px(10.))
-                    .mb(px(6.))
-                    .h(px(43.))
-                    .pb(px(5.))
-                    .border_b_1()
-                    .border_color(rgb(line))
-                    .child(account)
-                    .when(online && pending > 0, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(rgb(faint))
-                                .child(pending.to_string()),
-                        )
-                    })
-                    .when(online, |d| {
-                        d.child(self.rail_button(
-                            "sync",
-                            "icons/refresh-cw.svg",
-                            if self.busy { pal.accent } else { faint },
-                            28.,
-                            cx,
-                        ))
-                        .child(self.rail_button(
-                            "shared_project",
-                            "icons/plus.svg",
-                            faint,
-                            28.,
-                            cx,
-                        ))
-                    }),
-            );
-            for item in shared {
-                menu = menu.child(project_entry(item, true));
-            }
-        }
-        menu = menu
-            .child(div().h(px(1.)).flex_shrink_0().my(px(10.)).bg(rgb(line)))
-            .child(link(
-                "toggle_archived_section",
-                322,
-                "icons/archive.svg",
-                self.archived_open,
-                Some(archived.len()),
-            ));
+        let projects = rows(&self.state, "projects");
         if self.archived_open {
-            if archived.is_empty() {
+            menu = menu.child(
+                self.drawer_row(
+                    "toggle_archived_section",
+                    false,
+                    Some(self.navigation.archived.len()),
+                    row()
+                        .child(icons::icon("icons/archive.svg", 16., pal.ink))
+                        .child(label(self.t(322))),
+                    cx,
+                )
+                .mt(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .child(icons::icon("icons/chevron-down.svg", 14., pal.muted)),
+            );
+            if self.navigation.archived.is_empty() {
                 menu = menu.child(
                     div()
-                        .pl(px(32.))
-                        .text_size(px(13.))
-                        .text_color(rgb(faint))
+                        .pl(px(28.))
+                        .text_size(px(14.))
+                        .text_color(rgb(pal.muted))
                         .child(self.t(323).to_owned()),
                 );
             }
-            for p in archived {
-                menu = menu.child(self.rail_project(p, 1, false, (false, false), pal, cx));
+            for item in &self.navigation.archived {
+                if let Some(p) = projects.get(item.index) {
+                    menu = menu.child(self.rail_project(p, *item, pal, cx));
+                }
             }
         }
-        menu = menu.child(link(
-            "nav:trash",
-            8,
-            "icons/trash.svg",
-            matches!(self.screen.as_str(), "list" | "settings") && self.view == "trash",
-            Some(count("trash")),
-        ));
-        let mut panel = column()
+        for (shared, items) in [
+            (false, &self.navigation.personal),
+            (true, &self.navigation.shared),
+        ] {
+            if shared && items.is_empty() {
+                continue;
+            }
+            menu = menu.child(self.source_header(shared, pal, cx));
+            if !shared && !self.local_cfg.projects_open {
+                continue;
+            }
+            let mut hidden_below = usize::MAX;
+            for item in items {
+                if item.depth > hidden_below {
+                    continue;
+                }
+                let Some(p) = projects.get(item.index) else {
+                    continue;
+                };
+                hidden_below = if self.collapsed_projects.contains(txt(p, "id")) {
+                    item.depth
+                } else {
+                    usize::MAX
+                };
+                menu = menu.child(self.rail_project(p, *item, pal, cx));
+            }
+        }
+        let owner = cx.weak_entity();
+        let menu = menu
+            .overflow_y_scrollbar()
+            .context_menu(move |mut menu, _, cx| {
+                let Some(view) = owner.upgrade() else {
+                    return menu;
+                };
+                let app = view.read(cx);
+                for (action, title) in [
+                    ("menu_project", 326),
+                    ("settings_section:account", 392),
+                    ("settings_section:sidebar", 399),
+                ] {
+                    if title == 399 {
+                        menu = menu.separator();
+                    }
+                    let handle = owner.clone();
+                    menu = menu.item(PopupMenuItem::new(app.t(title).to_owned()).on_click(
+                        move |_, window, cx| {
+                            let _ = handle.update(cx, |h, cx| {
+                                if action.starts_with("settings_section:") {
+                                    h.act("settings", window, cx);
+                                    if h.screen != "settings" {
+                                        return;
+                                    }
+                                }
+                                h.act(action, window, cx);
+                            });
+                        },
+                    ));
+                }
+                menu
+            });
+        column()
             .relative()
             .w(px(width))
             .h_full()
             .flex_shrink_0()
             .gap_0()
             .bg(rgb(pal.sidebar_bg))
-            .text_color(rgb(ink))
-            .text_size(px(16.))
+            .text_color(rgb(pal.ink))
+            .text_size(px(17.))
             .line_height(px(21.))
             .child(header)
-            .child(menu);
-        if self.sidebar_menu {
-            let mut popup = column()
-                .id("sidebar-popup")
-                .absolute()
-                .top(px(43.))
-                .right(px(5.))
-                .w(px((width - 10.).min(255.)))
-                .gap_0()
-                .p(px(6.))
-                .rounded(px(12.))
-                .bg(rgb(pal.card_bg))
-                .shadow_lg()
-                .border_1()
-                .border_color(rgb(pal.border))
-                .occlude();
-            for (action, label, icon) in [
-                ("menu_settings", 13, "icons/settings.svg"),
-                ("open_search", 1, "icons/search.svg"),
-                ("menu_project", 326, "icons/plus.svg"),
-                ("ics", 101, "icons/calendar.svg"),
-                (
-                    "toggle_tags_section",
-                    if self.local_cfg.tags_open { 325 } else { 324 },
-                    "icons/tag.svg",
-                ),
-                ("sync", 102, "icons/refresh-cw.svg"),
-                ("menu_trash", 8, "icons/trash.svg"),
-            ] {
-                if (action == "sync" && !online)
-                    || (action == "ics" && (self.busy || bound(&self.state, "inbox").is_empty()))
-                {
-                    continue;
-                }
-                popup = popup.child(link(action, label, icon, false, None));
-            }
-            panel = panel.child(popup);
-        }
-        panel
+            .child(menu)
+            .when(self.sidebar_menu, |panel| {
+                panel.child(self.sidebar_popup(width, pal, cx))
+            })
     }
 }

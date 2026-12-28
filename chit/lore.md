@@ -1,5 +1,7 @@
 ## Required Behavior
 
+- Use the original skyarse/Planlet desktop interface in list mode as the visual reference. Check changes against rendered native windows. Keep Hina data, account and server behavior independent of Planlet integrations.
+- Request client decorations on Linux, only show supported caption buttons and avoid duplicating server decorations. Existing tasks open inline by default. Keep the same draft when changing editor presentation.
 - Closing the last window exits the process so no tray or hidden worker persists.
 - Key online profiles by `serverId|accountId` and verify cryptographic server identity (`POST /api/v1/identity/verify`) before sending tokens to a new server domain.
 - Never pass user file, SMB, or NFS paths through a shell when launching `xdg-open` or reading clipboard images.
