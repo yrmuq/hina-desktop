@@ -2198,21 +2198,8 @@ impl Hina {
                     let mut s = (*self.state).clone();
                     if op == "purge_trash" {
                         purge_trash_local(&mut s);
-                    } else {
-                        let ids = descendant_ids(&s, id);
-                        s["tasks"].as_array_mut().unwrap().retain(|t| {
-                            t["deleted"] != true
-                                || (t["id"] != id && !ids.iter().any(|d| t["id"] == *d))
-                        });
-                    }
-                    let surviving: HashSet<_> = rows(&s, "tasks")
-                        .iter()
-                        .map(|t| txt(t, "id").to_owned())
-                        .collect();
-                    for t in s["tasks"].as_array_mut().unwrap() {
-                        if !surviving.contains(txt(t, "parent")) {
-                            t.as_object_mut().unwrap().remove("parent");
-                        }
+                    } else if !purge_task_local(&mut s, id) {
+                        return;
                     }
                     self.save(s);
                 }
@@ -2543,6 +2530,9 @@ impl Hina {
                 }
             }
             "bind_inbox" | "bind_date" => {
+                if !active_binding(&self.state, id) {
+                    return;
+                }
                 let mut s = (*self.state).clone();
                 if !s["preferences"].is_object() {
                     s["preferences"] = json!({});

@@ -105,6 +105,44 @@ pub fn empty() -> V {
     })
 }
 
+pub fn can_bind(s: &V, project: &V) -> bool {
+    let login = txt(s, "login");
+    !txt(project, "id").is_empty()
+        && project["deleted"] != true
+        && project["archived"] != true
+        && project["hidden"] != true
+        && project["role"] != "viewer"
+        && !rows(project, "members")
+            .iter()
+            .any(|m| !login.is_empty() && m["login"] == login && m["role"] == "viewer")
+}
+
+pub fn active_binding(s: &V, id: &str) -> bool {
+    let projects = rows(s, "projects");
+    let Some(project) = projects.iter().find(|p| p["id"] == id) else {
+        return false;
+    };
+    if !can_bind(s, project) {
+        return false;
+    }
+    let mut parent = txt(project, "parent");
+    if parent.is_empty() {
+        return true;
+    }
+    let by_id: std::collections::HashMap<_, _> =
+        projects.iter().map(|p| (txt(p, "id"), p)).collect();
+    for _ in 0..projects.len() {
+        let Some(p) = by_id.get(parent).filter(|p| can_bind(s, p)) else {
+            return false;
+        };
+        parent = txt(p, "parent");
+        if parent.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn bound(s: &V, name: &str) -> String {
     let pref_key = if name == "inbox" {
         "inboxProject"
@@ -113,13 +151,18 @@ pub fn bound(s: &V, name: &str) -> String {
     };
     if let Some(id) = s["preferences"][pref_key]
         .as_str()
-        .filter(|id| !id.is_empty() && rows(s, "projects").iter().any(|p| p["id"] == *id))
+        .filter(|id| !id.is_empty() && active_binding(s, id))
     {
         return id.to_owned();
     }
     rows(s, "projects")
         .iter()
-        .find(|p| p["name"] == name)
+        .find(|p| {
+            p["name"] == name
+                && txt(p, "parent").is_empty()
+                && private_project(s, p)
+                && can_bind(s, p)
+        })
         .map(|p| txt(p, "id").to_owned())
         .unwrap_or_default()
 }
@@ -222,14 +265,14 @@ fn descendant_indexes(
     tasks: &[V],
     root_id: &str,
     project: Option<&str>,
-    live_only: bool,
+    deleted: Option<bool>,
 ) -> Vec<usize> {
     let mut children = std::collections::HashMap::<&str, Vec<usize>>::new();
     for (i, t) in tasks.iter().enumerate() {
         let parent = txt(t, "parent");
         if !parent.is_empty()
             && project.is_none_or(|p| t["project"] == p)
-            && (!live_only || t["deleted"] != true)
+            && deleted.is_none_or(|value| (t["deleted"] == true) == value)
         {
             children.entry(parent).or_default().push(i);
         }
@@ -251,7 +294,7 @@ fn descendant_indexes(
 
 pub fn descendant_ids(s: &V, root_id: &str) -> Vec<String> {
     let tasks = rows(s, "tasks");
-    descendant_indexes(tasks, root_id, None, false)
+    descendant_indexes(tasks, root_id, None, None)
         .into_iter()
         .map(|i| txt(&tasks[i], "id").to_owned())
         .collect()
@@ -342,6 +385,9 @@ pub fn route(s: &V, b: &mut V) {
     }
     let inbox_id = bound(s, "inbox");
     let date_id = bound(s, "date");
+    if inbox_id.is_empty() || date_id.is_empty() {
+        return;
+    }
     if txt(b, "day").is_empty() && b["project"] == date_id {
         b["project"] = json!(inbox_id);
     }
@@ -607,7 +653,7 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
                 .as_ref()
                 .map(|old| txt(old, "project").to_owned())
                 .unwrap_or_else(|| txt(&b, "project").to_owned());
-            for i in descendant_indexes(list, &root_id, Some(&orig_proj), false) {
+            for i in descendant_indexes(list, &root_id, Some(&orig_proj), None) {
                 let row = &mut list[i];
                 if moved_proj {
                     row["project"] = b["project"].clone();
@@ -653,7 +699,8 @@ pub fn apply(s: &mut V, mut b: V, project: bool) {
                 let mut id_map = std::collections::HashMap::new();
                 id_map.insert(orig_root.clone(), succ_id);
                 let mut cloned = Vec::new();
-                for i in descendant_indexes(list, &orig_root, Some(txt(&b, "project")), true) {
+                for i in descendant_indexes(list, &orig_root, Some(txt(&b, "project")), Some(false))
+                {
                     let mut child = list[i].clone();
                     let new_par = id_map[txt(&child, "parent")].clone();
                     let new_cid = uid();
@@ -915,6 +962,43 @@ impl Store {
     }
 }
 
+fn remove_tasks(s: &mut V, ids: &std::collections::HashSet<String>) {
+    if let Some(tasks) = s["tasks"].as_array_mut() {
+        tasks.retain_mut(|task| {
+            if ids.contains(txt(task, "id")) {
+                return false;
+            }
+            if ids.contains(txt(task, "parent")) {
+                task.as_object_mut().unwrap().remove("parent");
+            }
+            true
+        });
+    }
+    if let Some(pending) = s["pending"].as_array_mut() {
+        pending.retain(|c| !ids.contains(txt(&c["body"], "id")));
+    }
+}
+
+pub fn purge_task_local(s: &mut V, id: &str) -> bool {
+    if s["id"] != "local" || id.is_empty() {
+        return false;
+    }
+    let tasks = rows(s, "tasks");
+    let Some(root) = tasks.iter().find(|t| t["id"] == id && t["deleted"] == true) else {
+        return false;
+    };
+    let Some(project) = root["project"].as_str().filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    // A live child or a task in another project starts an independent branch.
+    let mut ids = std::collections::HashSet::from([id.to_owned()]);
+    for i in descendant_indexes(tasks, id, Some(project), Some(true)) {
+        ids.insert(txt(&tasks[i], "id").to_owned());
+    }
+    remove_tasks(s, &ids);
+    true
+}
+
 /// Permanently remove all trashed tasks (and trashed projects) from a profile snapshot.
 pub fn purge_trash_local(s: &mut V) -> usize {
     let me = s["id"]
@@ -929,7 +1013,6 @@ pub fn purge_trash_local(s: &mut V) -> usize {
         .filter(|p| owned_or_local(p))
         .map(|p| txt(p, "id").to_owned())
         .collect();
-    let mut removed = 0usize;
     let to_drop: std::collections::HashSet<String> = rows(s, "tasks")
         .iter()
         .filter(|t| {
@@ -937,14 +1020,8 @@ pub fn purge_trash_local(s: &mut V) -> usize {
         })
         .map(|t| txt(t, "id").to_owned())
         .collect();
-    if let Some(arr) = s["tasks"].as_array_mut() {
-        let before = arr.len();
-        arr.retain(|t| !to_drop.contains(txt(t, "id")));
-        removed += before.saturating_sub(arr.len());
-    }
-    if let Some(arr) = s["pending"].as_array_mut() {
-        arr.retain(|c| !to_drop.contains(txt(&c["body"], "id")));
-    }
+    let mut removed = to_drop.len();
+    remove_tasks(s, &to_drop);
     let remaining_task_projs: std::collections::HashSet<String> = rows(s, "tasks")
         .iter()
         .map(|t| txt(t, "project").to_owned())
@@ -1982,6 +2059,65 @@ mod tests {
         }
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn purge_removes_only_the_selected_trashed_branch_in_its_project() {
+        let mut s = empty();
+        s["tasks"] = json!([
+            {"id":"root","project":"inbox","deleted":true},
+            {"id":"child","project":"inbox","parent":"root","deleted":true},
+            {"id":"leaf","project":"inbox","parent":"child","deleted":true},
+            {"id":"other","project":"date","parent":"root","deleted":true},
+            {"id":"back","project":"inbox","parent":"other","deleted":true},
+            {"id":"live","project":"inbox","parent":"child"},
+            {"id":"separate","project":"inbox","parent":"live","deleted":true}
+        ]);
+        let before = s.clone();
+        assert!(!purge_task_local(&mut s, "live"));
+        assert!(!purge_task_local(&mut s, "missing"));
+        assert_eq!(s, before);
+        assert!(purge_task_local(&mut s, "root"));
+        assert_eq!(
+            s["tasks"],
+            json!([
+                {"id":"other","project":"date","deleted":true},
+                {"id":"back","project":"inbox","parent":"other","deleted":true},
+                {"id":"live","project":"inbox"},
+                {"id":"separate","project":"inbox","parent":"live","deleted":true}
+            ])
+        );
+        assert_eq!(purge_trash_local(&mut s), 3);
+        assert_eq!(s["tasks"], json!([{"id":"live","project":"inbox"}]));
+    }
+
+    #[test]
+    fn inactive_bindings_fall_back_to_active_private_defaults() {
+        let mut s = empty();
+        s["projects"].as_array_mut().unwrap().extend([
+            json!({"id":"root","name":"Root"}),
+            json!({"id":"nested","name":"Nested","parent":"root"}),
+        ]);
+        s["preferences"]["dateProject"] = json!("nested");
+        assert_eq!(bound(&s, "date"), "nested");
+        for field in ["archived", "deleted", "hidden"] {
+            for index in [2, 3] {
+                s["projects"][index][field] = json!(true);
+                assert_eq!(bound(&s, "date"), "date");
+                let mut task = json!({"id":"task","project":"inbox","day":"2027-01-02"});
+                route(&s, &mut task);
+                assert_eq!(task["project"], "date");
+                s["projects"][index][field] = json!(false);
+            }
+        }
+        assert_eq!(bound(&s, "date"), "nested");
+        s["id"] = json!("server|user");
+        s["projects"][2]["archived"] = json!(true);
+        s["projects"][1] = json!({"id":"other","name":"date","owner":"else","shared":true});
+        assert!(bound(&s, "date").is_empty());
+        let mut task = json!({"id":"task","project":"inbox","day":"2027-01-02"});
+        route(&s, &mut task);
+        assert_eq!(task["project"], "inbox");
     }
 
     #[test]

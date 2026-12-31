@@ -12,6 +12,8 @@
 - Keep rejected edits and migration sources. Private recovery uses an owned, unshared destination. Confirm online trash and project changes before reflecting them locally.
 - Isolate Hina dev from stable data, credentials, activation sockets, autostart and desktop identity. Older builds used the stable path, which must remain untouched.
 - Keep pending mutations and task changes in the same encrypted edit. Only clear saved edits after atomically replacing their base. Older binaries cannot replay this log.
+- Purging one task follows only trashed descendants in its own project. Keep other branches recoverable and detach survivors from removed parents.
+- Use only active projects for inbox and date bindings. When a project or its ancestor becomes unavailable, fall back only to a private default.
 - Import only over HTTPS for CalDAV. Online calendar imports require server-enforced private destinations. Missing capabilities must never cause a fallback to an unguarded write.
 
 ## Compatibility Workarounds

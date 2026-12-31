@@ -1030,7 +1030,8 @@ impl Hina {
                     .flex_wrap()
                     .child(div().text_xs().child(self.t(9).to_owned()));
                 for p in rows(&self.state, "projects") {
-                    if p["deleted"] == true {
+                    if self.navigation.inactive.contains(txt(p, "id")) || !can_bind(&self.state, p)
+                    {
                         continue;
                     }
                     let pid = txt(p, "id");
