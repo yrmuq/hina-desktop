@@ -372,6 +372,16 @@ fn initials(name: &str) -> String {
     }
 }
 
+fn quick_add_finished(
+    quick_add: bool,
+    keep_adding: bool,
+    screen: &str,
+    editing: bool,
+    search: bool,
+) -> bool {
+    quick_add && !keep_adding && screen == "list" && !editing && !search
+}
+
 impl Hina {
     fn new(quick_add_mode: bool, win: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::open();
@@ -1635,21 +1645,37 @@ impl Hina {
         if let Some(record) = move_undo {
             self.show_undo(LastUndo::Single(record), cx);
         }
-        if self.quick_add_mode && !self.keep_adding && txt(&self.original_task, "title").is_empty()
-        {
-            let wait_online = self.session.is_some();
-            if wait_online {
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(1200))
-                        .await;
-                    let _ = cx.update(|cx| cx.quit());
-                })
-                .detach();
-            } else {
-                cx.quit();
-            }
+    }
+
+    fn should_exit_quick_add(&self) -> bool {
+        quick_add_finished(
+            self.quick_add_mode,
+            self.keep_adding,
+            &self.screen,
+            self.selected_task_id.is_some(),
+            self.search_open,
+        )
+    }
+
+    fn finish_quick_add(&self, cx: &mut Context<Self>) {
+        if !self.should_exit_quick_add() {
+            return;
         }
+        if self.session.is_none() {
+            cx.quit();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = this.update(cx, |h, cx| {
+                if h.should_exit_quick_add() {
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
     }
 
     // Online destructive actions and project preferences are committed only by the server.
@@ -1774,6 +1800,10 @@ impl Hina {
     }
 
     fn act(&mut self, a: &str, win: &mut Window, cx: &mut Context<Self>) {
+        // A new interaction during the sync grace period cancels the pending exit.
+        if self.selected_task_id.is_none() {
+            self.quick_add_mode = false;
+        }
         if a != "sidebar_menu" {
             self.sidebar_menu = false;
         }
@@ -3696,6 +3726,8 @@ impl Hina {
                     self.save_detail(cx);
                     if self.keep_adding && self.selected_task_id.is_none() {
                         self.open_task_in(Some(&project), win, cx);
+                    } else {
+                        self.finish_quick_add(cx);
                     }
                 } else if self.leave_detail(cx) {
                     self.back()
@@ -5052,6 +5084,7 @@ fn main() {
                                             .update(|win, app| {
                                                 win.activate_window();
                                                 let _ = this.update(app, |h, cx| {
+                                                    h.quick_add_mode = false;
                                                     if request[0] == 1
                                                         && h.screen == "list"
                                                         && !h.search_open
@@ -5086,7 +5119,17 @@ fn main() {
 
 #[cfg(test)]
 mod ui_tests {
-    use super::{Undo, json, save_with_subtask, store};
+    use super::{Undo, json, quick_add_finished, save_with_subtask, store};
+    #[test]
+    fn quick_add_exits_only_while_the_saved_window_is_idle() {
+        assert!(quick_add_finished(true, false, "list", false, false));
+        assert!(!quick_add_finished(false, false, "list", false, false));
+        assert!(!quick_add_finished(true, true, "list", false, false));
+        assert!(!quick_add_finished(true, false, "list", true, false));
+        assert!(!quick_add_finished(true, false, "list", false, true));
+        assert!(!quick_add_finished(true, false, "settings", false, false));
+    }
+
     #[test]
     fn new_subtask_inherits_the_final_bound_project() {
         for (project, day, expected) in [("inbox", "2026-01-02", "date"), ("date", "", "inbox")] {
